@@ -1008,15 +1008,15 @@ class HomeConsumer(AsyncWebsocketConsumer):
         _, count = pipe.execute()
         return count > limit
 
-    async def set_stream_live_chat(self, *, user_id: int = None, name: str = None, enabled: bool = None, **kwargs):
-        return await self._set_stream_chat_flag("live_chat", name, user_id, enabled, **kwargs)
+    # ownership comes from the connection scope (_check_stream_owner_permission),
+    # so the dispatcher's user_id is left in **kwargs
+    async def set_stream_live_chat(self, *, name: str = None, enabled: bool = None, **kwargs):
+        return await self._set_stream_chat_flag("live_chat", name, enabled, **kwargs)
 
-    async def set_stream_anonymous_chat(
-        self, *, user_id: int = None, name: str = None, enabled: bool = None, **kwargs
-    ):
-        return await self._set_stream_chat_flag("anonymous_chat", name, user_id, enabled, **kwargs)
+    async def set_stream_anonymous_chat(self, *, name: str = None, enabled: bool = None, **kwargs):
+        return await self._set_stream_chat_flag("anonymous_chat", name, enabled, **kwargs)
 
-    async def _set_stream_chat_flag(self, field: str, name, user_id, enabled, **kwargs):
+    async def _set_stream_chat_flag(self, field: str, name, enabled, **kwargs):
         if not name:
             return self._error(_ERR_NO_STREAM_NAME, **kwargs)
         stream = await self._fetch_stream(name)
