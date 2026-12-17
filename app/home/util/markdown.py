@@ -71,6 +71,10 @@ _ALLOWED_ATTRS = {
     "th": frozenset({"align", "style"}),
 }
 _ID_RE = re.compile(r"^[A-Za-z][\w:.-]{0,127}$")
+# The rendered markdown sits ahead of the preview chrome in the DOM, so an
+# author id like "toast" or "text-preview" would win getElementById for the
+# host page. Namespace every id the author can emit (GitHub does the same).
+_ID_PREFIX = "user-content-"
 _ALIGN_RE = re.compile(r"^(left|center|right|justify)$", re.IGNORECASE)
 _DIM_RE = re.compile(r"^\d{1,4}$")
 # Markdown extra emits table alignment as a style, not an align attribute.
@@ -124,6 +128,27 @@ def _attr_value_ok(name: str, value: str) -> bool:
     return True
 
 
+def _scoped_id(name: str) -> str:
+    # Idempotent, so sanitizing already-sanitized output does not drift.
+    return name if name.startswith(_ID_PREFIX) else _ID_PREFIX + name
+
+
+def _scoped_href(value: str) -> str:
+    # Same-document links follow the ids they point at. A bare "#" stays as is.
+    target = value.strip()
+    if len(target) > 1 and target.startswith("#"):
+        return "#" + _scoped_id(target[1:])
+    return value
+
+
+def _scoped_value(name: str, value: str) -> str:
+    if name == "id":
+        return _scoped_id(value)
+    if name == "href":
+        return _scoped_href(value)
+    return value
+
+
 def _render_attrs(tag: str, attrs) -> str:
     allowed = set(_ALLOWED_ATTRS.get(tag, ()))
     if _heading_allows_id(tag):
@@ -132,7 +157,7 @@ def _render_attrs(tag: str, attrs) -> str:
     for name, value in attrs:
         name = (name or "").lower()
         if name in allowed and value is not None and _attr_value_ok(name, value):
-            rendered.append(f' {name}="{html.escape(value, quote=True)}"')
+            rendered.append(f' {name}="{html.escape(_scoped_value(name, value), quote=True)}"')
     return "".join(rendered)
 
 

@@ -29,6 +29,31 @@ class _BalanceChecker(HTMLParser):
             self.errors.append(f"unexpected </{tag}> with {self.stack}")
 
 
+class _Anchors(HTMLParser):
+    """Collect the ids and the same-document link targets of an output."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.ids: list[str] = []
+        self.fragments: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        for name, value in attrs:
+            if name == "id":
+                self.ids.append(value)
+            elif name == "href" and value.startswith("#") and len(value) > 1:
+                self.fragments.append(value[1:])
+
+    handle_startendtag = handle_starttag
+
+
+def anchors(output: str) -> _Anchors:
+    collected = _Anchors()
+    collected.feed(output)
+    collected.close()
+    return collected
+
+
 def unbalanced(output: str) -> list[str]:
     checker = _BalanceChecker()
     checker.feed(output)
@@ -78,8 +103,8 @@ class MarkdownSanitizeTest(SimpleTestCase):
     def test_table_alignment_and_footnote_ids_survive(self):
         rendered = render_markdown("| a | b |\n| --- | ---: |\n| 1 | 2 |\n\nText[^1]\n\n[^1]: note\n")
         self.assertIn("text-align: right", rendered)
-        self.assertIn('id="fn:1"', rendered)
-        self.assertIn('id="fnref:1"', rendered)
+        self.assertIn('id="user-content-fn:1"', rendered)
+        self.assertIn('id="user-content-fnref:1"', rendered)
 
     def test_definition_list_and_details_are_kept(self):
         rendered = sanitize_html("<dl><dt>term</dt><dd>def</dd></dl><details><summary>S</summary>body</details>")
@@ -173,3 +198,102 @@ class MarkdownBalanceTest(SimpleTestCase):
         self.assertIn('<td style="text-align: right;">2</td>', rendered)
         self.assertIn('<img alt="i" src="/i.png" />', rendered)
         self.assertIn("<hr />", rendered)
+
+
+class MarkdownIdScopeTest(SimpleTestCase):
+    """Author ids must not be able to shadow the host page's elements."""
+
+    HOST_IDS = [
+        "toast",
+        "text-preview",
+        "md-source",
+        "mdViewSource",
+        "preview-sidebar",
+        "md-rendered",
+        "file-preview-panel",
+    ]
+
+    def test_heading_ids_are_prefixed(self):
+        rendered = render_markdown("# text-preview\n\n## Section")
+        self.assertIn('id="user-content-text-preview"', rendered)
+        self.assertIn('id="user-content-section"', rendered)
+        self.assertNotIn('id="text-preview"', rendered)
+
+    def test_raw_html_ids_cannot_match_host_ids(self):
+        for host_id in self.HOST_IDS:
+            source = f'<h1 id="{host_id}">a</h1><a id="{host_id}">b</a><sup id="{host_id}">c</sup><ul><li id="{host_id}">d</li></ul>'
+            for func in (render_markdown, sanitize_html):
+                with self.subTest(host_id=host_id, func=func.__name__):
+                    found = anchors(func(source)).ids
+                    self.assertEqual(len(found), 4)
+                    self.assertEqual(found, [f"user-content-{host_id}"] * 4)
+
+    def test_every_emitted_id_is_prefixed(self):
+        source = "[TOC]\n\n# One\n\n## One\n\nText[^1] again[^1]\n\n<a id='x'>y</a> <sup id='z'>w</sup>\n\n[^1]: n\n"
+        found = anchors(render_markdown(source)).ids
+        self.assertGreaterEqual(len(found), 7)
+        self.assertTrue(all(value.startswith("user-content-") for value in found), found)
+
+    def test_footnote_ids_and_links_are_prefixed(self):
+        rendered = render_markdown("A[^1] B[^1] C[^2]\n\n[^1]: one\n[^2]: two\n")
+        for expected in (
+            'id="user-content-fnref:1"',
+            'id="user-content-fnref2:1"',
+            'id="user-content-fnref:2"',
+            'id="user-content-fn:1"',
+            'id="user-content-fn:2"',
+            'href="#user-content-fn:1"',
+            'href="#user-content-fnref:1"',
+            'href="#user-content-fnref2:1"',
+        ):
+            self.assertIn(expected, rendered)
+
+    def test_fragment_links_follow_the_ids(self):
+        self.assertIn('href="#user-content-frag"', render_markdown("[x](#frag)"))
+        self.assertIn('href="#user-content-frag"', sanitize_html('<a href="#frag">x</a>'))
+        self.assertIn('href="#user-content-frag"', sanitize_html('<a href=" \t#frag ">x</a>'))
+
+    def test_prefix_is_not_applied_twice(self):
+        self.assertEqual(sanitize_html('<a href="#user-content-x">a</a>'), '<a href="#user-content-x">a</a>')
+        self.assertEqual(sanitize_html('<h2 id="user-content-x">a</h2>'), '<h2 id="user-content-x">a</h2>')
+        once = render_markdown("[TOC]\n\n# One\n\nA[^1]\n\n[^1]: n\n")
+        self.assertEqual(sanitize_html(once), once)
+
+    def test_bare_hash_and_other_urls_are_left_alone(self):
+        for value in (
+            "#",
+            "https://example.com/#frag",
+            "docs/a.md#sec",
+            "?q=#x",
+            "/page#frag",
+            "mailto:a@example.com",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(sanitize_html(f'<a href="{value}">x</a>'), f'<a href="{value}">x</a>')
+
+    def test_rejected_urls_are_still_dropped_not_rewritten(self):
+        self.assertEqual(sanitize_html('<a href="//evil.example/#x">x</a>'), "<a>x</a>")
+        self.assertEqual(sanitize_html('<a href="javascript:#x">x</a>'), "<a>x</a>")
+
+    def test_invalid_ids_are_still_dropped(self):
+        self.assertEqual(sanitize_html('<a id="bad id">x</a>'), "<a>x</a>")
+        self.assertEqual(sanitize_html('<a id="1a">x</a>'), "<a>x</a>")
+
+    def test_no_dangling_same_document_links(self):
+        source = (
+            "[TOC]\n\n# Title\n\n## Title\n\n## Title\n\n# Other Part\n\n"
+            "Text[^1] and again[^1] and[^2].\n\n[^1]: note one\n[^2]: note two\n\n"
+            '<a id="rawid">anchor</a> <a href="#rawid">jump</a> <a href="#">bare</a>\n'
+        )
+        found = anchors(render_markdown(source))
+        self.assertGreaterEqual(len(found.fragments), 10)
+        self.assertEqual([frag for frag in found.fragments if frag not in found.ids], [])
+        self.assertEqual(len(found.ids), len(set(found.ids)))
+        for expected in (
+            "user-content-title",
+            "user-content-title_1",
+            "user-content-title_2",
+            "user-content-other-part",
+        ):
+            self.assertIn(expected, found.fragments)
+            self.assertIn(expected, found.ids)
