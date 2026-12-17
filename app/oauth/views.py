@@ -59,9 +59,10 @@ USERNAME_REQUIRED = "Username is required."
 PASSKEY_REG_FAILED = "Passkey registration failed."
 PASSKEY_ALREADY_REGISTERED = "This passkey is already registered."
 SETUP_COMPLETE = "Setup has already been completed."
-# ?state= value a native client sends to mark its own login; the OAuth callback
-# reports it for a verified native login so post_login can label the session.
+# ?state= value a native client sends to mark an entry request as its own, and
+# the session key that carries that mark to the callback / passkey completion.
 NATIVE_AUTH_STATE = "iOSApp"
+NATIVE_AUTH_SESSION_KEY = "native_auth_state"
 
 provider_map = {
     "github": GithubOauth,
@@ -92,6 +93,11 @@ def oauth_show(request):
         if not user or not site_settings.get_local_auth():
             return HttpResponse(status=401)
 
+        # A password login is never a native handoff; drop the marker the login
+        # page set so it cannot leak into a later provider or passkey login. A
+        # failed attempt returned above and keeps it, so a native client can
+        # still fall back to the passkey button on the same page.
+        request.session.pop(NATIVE_AUTH_SESSION_KEY, None)
         if response := pre_login(request, user, site_settings):
             return response
         login(request, user)
@@ -113,25 +119,36 @@ def oauth_show(request):
     if "next" in request.GET:
         log.debug("setting login_next_url to: %s", request.GET.get("next"))
         request.session["login_next_url"] = request.GET.get("next")
-    # Persist ?state=iOSApp from a native client opening the login page in a web
-    # auth session so AJAX ceremonies (passkey) can later return a native-scheme
+    # A native client opens the login page in a web auth session with
+    # ?state=iOSApp so AJAX ceremonies (passkey) can later return a native-scheme
     # redirect with a token. Cleared after consumption in those views.
-    if request.GET.get("state"):
-        request.session["native_auth_state"] = request.GET.get("state")
+    native_state = _remember_native_auth(request)
     # if request.META.get("HTTP_USER_AGENT", "").startswith("DjangoFiles iOS"):
     if is_mobile(request, "ios"):
         # If a native app is redirect to login in the app web view,
         # we need to tell the app the client is no longer authenticated
         log.debug("CustomSchemeRedirect: djangofiles://logout")
         return CustomSchemeRedirect("djangofiles://logout")
-    return render(request, "login.html", {"local": site_settings.get_local_auth()})
+    # native_state lets the provider buttons carry the marker forward, because
+    # starting a provider login resets it (see _remember_native_auth).
+    return render(request, "login.html", {"local": site_settings.get_local_auth(), "native_state": native_state})
 
 
-def _remember_native_auth(request):
-    """Native clients open /oauth/<provider>/?state=iOSApp so the session cookie
-    exists before the provider redirect. The nonce is then iOSApp.<nonce>."""
-    if request.GET.get("state") == "iOSApp":
-        request.session["native_auth_state"] = "iOSApp"
+def _remember_native_auth(request) -> str:
+    """Make the session's native marker describe only the current entry request.
+
+    Native clients open the login page or /oauth/<provider>/ with
+    ?state=iOSApp so the session cookie exists before the provider redirect;
+    the nonce is then iOSApp.<nonce>. Anything else (no state, or a value we do
+    not know) clears the marker, so a link someone else crafted earlier cannot
+    turn this browser login, or a settings-page provider link, into a native
+    handoff. Returns the marker when set, otherwise an empty string.
+    """
+    if request.GET.get("state") == NATIVE_AUTH_STATE:
+        request.session[NATIVE_AUTH_SESSION_KEY] = NATIVE_AUTH_STATE
+        return NATIVE_AUTH_STATE
+    request.session.pop(NATIVE_AUTH_SESSION_KEY, None)
+    return ""
 
 
 def _username_taken(username, user):
@@ -575,8 +592,8 @@ def passkey_auth_complete(request):
     # Native client (e.g. iOS web auth session): hand off via the djangofiles://
     # scheme with a freshly minted token so the app can store it directly,
     # mirroring oauth_callback's native-auth handoff.
-    native_state = request.session.pop("native_auth_state", None)
-    if native_state == "iOSApp":
+    native_state = request.session.pop(NATIVE_AUTH_SESSION_KEY, None)
+    if native_state == NATIVE_AUTH_STATE:
         token = create_api_token(user, request)
         return JsonResponse(
             {
@@ -937,6 +954,9 @@ def oauth_webhook(request):
     View  /oauth/webhook/
     """
     site_settings = SiteSettings.objects.settings()
+    # A settings-page webhook authorization is never native; drop any marker so
+    # the nonce issued below is not turned into iOSApp.<nonce>.
+    request.session.pop(NATIVE_AUTH_SESSION_KEY, None)
     # remember which settings page initiated the flow; site scope is superuser only
     scope = "site" if request.GET.get("scope") == "site" and request.user.is_superuser else "user"
     request.session["webhook_scope"] = scope
