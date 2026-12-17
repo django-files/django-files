@@ -258,7 +258,7 @@ function getFileLink(data, type, row, _meta) {
 function getPwIcon(data, type, row, _meta) {
     const pwIcon = faKey.cloneNode(true)
     pwIcon.classList.add('passwordStatus')
-    if (!row.password) {
+    if (!row.password && !row.has_password) {
         pwIcon.classList.add('d-none')
     }
     return pwIcon

@@ -1269,9 +1269,16 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug(f"Sent albums: {albums}")
         log.debug(f"Current Albums: {file_albums}")
         added = {}
+        allowed = Albums.objects.all()
+        if not self.scope["user"].is_superuser:
+            # only albums the caller owns may be attached
+            allowed = allowed.filter(user_id=user_id)
         for album_id in albums:
             if album_id not in file_albums:
-                album = Albums.objects.filter(id=album_id)[0]
+                album = allowed.filter(id=album_id).first()
+                if album is None:
+                    log.warning("set_file_albums: user %s may not add to album %s", user_id, album_id)
+                    continue
                 file.albums.add(album)
                 added[album.id] = album.name
                 log.debug(f"Adding file {pk} to album {album.name}")

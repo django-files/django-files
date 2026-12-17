@@ -957,7 +957,10 @@ async function addNodes() {
 const imageExtensions = /\.(gif|ico|jpeg|jpg|png|webp|avif)$/i
 
 function addGalleryFile(file, top = false) {
-    if (file.mime?.startsWith('video/')) {
+    if (file.locked) {
+        // password-protected file we may not open: no thumb, link goes to unlock page
+        return addGalleryGeneric(file, top)
+    } else if (file.mime?.startsWith('video/')) {
         return addGalleryVideo(file, top)
     } else if (imageExtensions.test(file.name)) {
         return addGalleryImage(file, top)
@@ -980,7 +983,8 @@ function buildGalleryCard(file, top = false) {
     topLeft.appendChild(privateStatus)
     const passwordIcon = faKey.cloneNode(true)
     passwordIcon.classList.add('passwordStatus')
-    if (!file.password) passwordIcon.style.visibility = 'hidden'
+    if (!file.password && !file.has_password)
+        passwordIcon.style.visibility = 'hidden'
     topLeft.appendChild(passwordIcon)
     const expireIcon = faHourglass.cloneNode(true)
     if (!file.expr) {

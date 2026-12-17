@@ -166,11 +166,21 @@ def album_allows_public_upload(ref: Optional[str]) -> Optional[Albums]:
 
 
 def _attach_album(file: Files, albums: Optional[str]) -> None:
-    album = resolve_album_ref(albums)
+    # albums are (user, name)-unique, so prefer the uploader's own album on a name ref
+    album = None
+    if albums and not str(albums).isnumeric():
+        album = Albums.objects.filter(user_id=file.user_id, name=albums).first()
+    album = album or resolve_album_ref(albums)
     log.debug("album: %s", album)
-    if album:
-        file.albums.add(album)
-        file.save()
+    if not album:
+        return
+    # only the album owner, a superuser, or an album open to public uploads
+    # may receive files; never trust the upload's album ref on its own
+    if not (album.user_id == file.user_id or file.user.is_superuser or album_allows_public_upload(str(album.id))):
+        log.warning("_attach_album: user %s may not add files to album %s", file.user_id, album.id)
+        return
+    file.albums.add(album)
+    file.save()
 
 
 def _attach_pub_album(file: Files, user: CustomUser) -> None:

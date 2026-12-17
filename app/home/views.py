@@ -758,16 +758,16 @@ def url_route_view(request, filename):
         "static_meta_url": file.get_meta_static_url(site_url),
         "file_avatar_url": file.user.get_avatar_url(),
         "full_context": request.user.is_authenticated and (request.user == file.user or request.user.is_superuser),
-        "native_app_arg": (
-            f"djangofiles://preview/?url={site_url}"
-            f"&file_name={quote(file.name)}&file_id={file.id}"
-            f"&file_password={quote(file.password)}"
-        ),
+        # no password here: the locked/unlock page renders this ctx too
+        "native_app_arg": f"djangofiles://preview/?url={site_url}&file_name={quote(file.name)}&file_id={file.id}",
     }
     if session_view:
         request.session[f"view_{file.name}"] = False
     if lock := handle_lock(request, ctx=ctx):
         return lock
+    if file.password:
+        # past the lock: viewer is the owner or already supplied the password
+        ctx["native_app_arg"] += f"&file_password={quote(file.password)}"
     gps_info = file.exif.get("GPSInfo", {}) if isinstance(file.exif, dict) else {}
     gps_lat, gps_lon = extract_gps_decimal(gps_info)
     ctx["gps_lat"] = gps_lat
