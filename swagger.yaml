@@ -869,12 +869,23 @@ paths:
   /album/{album_id}:
     get:
       summary: Get Album Details
+      description: |
+        Owners and superusers can read any of their albums. Other users can
+        read public albums; password-protected albums require `?password=`.
+        The album password is only included for the owner (others get
+        `has_password`).
       tags:
         - Albums
       security:
         - Authorization: []
       parameters:
         - $ref: "#/components/parameters/AlbumId"
+        - name: password
+          in: query
+          required: false
+          description: Album password, for password-protected albums you don't own.
+          schema:
+            type: string
       responses:
         "200":
           description: Album details
@@ -882,8 +893,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Album"
+        "403":
+          description: Album password required
         "404":
-          description: Album not found
+          description: Album not found (or private and not yours)
     patch:
       summary: Update an Album
       description: |
@@ -1024,8 +1037,10 @@ paths:
       summary: Redirect to a Random File in an Album (by album ID)
       description: |
         Redirects to the raw URL of a random file in the given album.
-        Unauthenticated requests are allowed for public albums; private albums
-        return 404 when unauthenticated.
+        Access follows the album listing (`/files/?album=`): album owners see
+        every file; anyone else needs a public album (password albums require
+        `?password=`) and is only offered files that are neither private nor
+        password-protected.
       tags:
         - Albums
       security:
@@ -1037,13 +1052,21 @@ paths:
           required: true
           schema:
             type: integer
+        - name: password
+          in: query
+          description: Album password, for password-protected albums
+          required: false
+          schema:
+            type: string
       responses:
         "302":
           description: Redirect to a random file's raw URL
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Album password required, or the album's max views are used up
         "404":
-          description: Album not found (or private and unauthenticated)
+          description: Album not found (or private)
 
   /random/album/{user_album}/{idname}/:
     get:
@@ -1068,13 +1091,21 @@ paths:
           required: true
           schema:
             type: string
+        - name: password
+          in: query
+          description: Album password, for password-protected albums
+          required: false
+          schema:
+            type: string
       responses:
         "302":
           description: Redirect to a random file's raw URL
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Album password required, or the album's max views are used up
         "404":
-          description: Album not found (or private and unauthenticated)
+          description: Album not found (or private)
 
   /shorten/:
     post:
@@ -1308,11 +1339,16 @@ paths:
     patch:
       summary: Update Current User
       description: |
-        Updates fields on the authenticated user's profile. Any model field
-        may be supplied (e.g. `first_name`, `timezone`, `default_expire`,
-        `default_color`, `remove_exif`, `default_file_private`). `password`
-        sets a new password. Non-superusers cannot change `is_superuser`,
-        `is_staff`, or `authorization`. Returns the updated profile.
+        Updates fields on the authenticated user's profile. Editable fields:
+        `first_name`, `timezone`, `default_expire`, `default_color`,
+        `nav_color_1`, `nav_color_2`, `remove_exif_geo`, `remove_exif`,
+        `show_exif_preview`, `default_upload_name_format`,
+        `user_avatar_choice`, `default_file_private`, `default_file_password`.
+        Superusers may additionally set `storage_quota`, `is_superuser`,
+        `is_staff`, `is_active`, `username`, `email`, `last_name`, and
+        `password`; non-superusers get 403 for `password` (use the account
+        settings page). Other fields are ignored. Invalid values return 400.
+        Returns the updated profile.
       tags:
         - Users
       security:
@@ -2185,7 +2221,9 @@ paths:
         Returns the slash commands available to the requesting user for the
         given stream, plus chat context so clients know whether to show the
         input bar. Authentication is optional; owners receive additional
-        stream/moderation commands.
+        stream/moderation commands. Private streams return 404 to anonymous
+        callers. For password-protected streams, `title` and `description`
+        are blank unless the caller is the owner or passes `?password=`.
       tags:
         - Streams
       security:
@@ -2193,6 +2231,12 @@ paths:
         - {}
       parameters:
         - $ref: "#/components/parameters/StreamName"
+        - name: password
+          in: query
+          description: Stream password, for password-protected streams
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           description: Available commands and chat context
@@ -2201,7 +2245,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/StreamCommands"
         "404":
-          description: Stream not found
+          description: Stream not found (or private and unauthenticated)
 
   /stream/auth/:
     get:

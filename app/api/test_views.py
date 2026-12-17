@@ -16,7 +16,7 @@ from home.models import Albums, Files, ShortURLs, Stream
 from home.util.auth import create_api_token, hash_token
 from home.util.storage import file_rename
 from home.util.urls import remote_url_error
-from oauth.models import ApiToken, CustomUser
+from oauth.models import ApiToken, CustomUser, UserInvites
 from settings.models import SiteSettings
 
 log = logging.getLogger("app")
@@ -1295,8 +1295,12 @@ class AlbumFilesAccessTestCase(TestCase):
     def test_non_owner_public_album_same_as_anonymous(self):
         self.client.force_login(self.other)
         response = self.list_album(self.public_album)
+        self.assertEqual(response.status_code, 200)
         self.assertEqual(self.names(response), {"public.txt", "pw.txt"})
         self.assert_no_secrets(response)
+        pw = next(f for f in response.json()["files"] if f["name"] == "pw.txt")
+        self.assertTrue(pw["locked"])
+        self.assertTrue(pw["has_password"])
 
     def test_privacy_param_cannot_bypass_gate(self):
         response = self.list_album(self.public_album, privacy="private")
@@ -1384,3 +1388,465 @@ class AlbumAttachOwnershipTestCase(TestCase):
         with mock.patch("home.consumers.file_album_websocket"):
             consumer.set_file_albums(user_id=self.other.id, pk=file.id, albums=[self.private_album.id])
         self.assertFalse(file.albums.exists())
+
+
+class InvitePermissionsTestCase(TestCase):
+    """Only superusers may create invites (they can grant superuser and quotas)."""
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.superuser = CustomUser.objects.create_superuser(
+            username="invite-admin", email="invite-admin@test.com", password=TEST_PASSWORD  # nosec  # NOSONAR
+        )
+        cls.user = CustomUser.objects.create_user(username="invite-user", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.user_token = create_api_token(cls.user, name="Test Token")
+
+    def setUp(self):
+        from django.core.cache import cache as _cache
+
+        # invites_view is cache_page'd
+        _cache.clear()
+
+    def post_invite(self, **kwargs):
+        body = json.dumps({"super_user": True, "storage_quota": "0", "max_uses": 1})
+        return self.client.post(reverse("api:invites"), data=body, content_type="application/json", **kwargs)
+
+    def test_regular_user_session_cannot_create_invite(self):
+        self.client.force_login(self.user)
+        self.assertEqual(self.post_invite().status_code, 403)
+        self.assertFalse(UserInvites.objects.exists())
+
+    def test_regular_user_token_cannot_create_invite(self):
+        response = self.post_invite(HTTP_AUTHORIZATION=f"Bearer {self.user_token}")
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(UserInvites.objects.exists())
+
+    def test_anonymous_cannot_create_invite(self):
+        self.assertIn(self.post_invite().status_code, (401, 403))
+        self.assertFalse(UserInvites.objects.exists())
+
+    def test_superuser_can_create_invite(self):
+        self.client.force_login(self.superuser)
+        response = self.post_invite()
+        self.assertEqual(response.status_code, 200)
+        invite = UserInvites.objects.get()
+        self.assertTrue(invite.super_user)
+        self.assertEqual(invite.owner, self.superuser)
+
+    def test_regular_user_cannot_delete_invite(self):
+        invite = UserInvites.objects.create(owner=self.superuser)
+        self.client.force_login(self.user)
+        response = self.client.delete(reverse("api:invite-detail", kwargs={"invite_id": invite.id}))
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(UserInvites.objects.filter(id=invite.id).exists())
+
+
+class UserPatchFieldsTestCase(TestCase):
+    """PATCH /api/user/ only applies an explicit allowlist of fields."""
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.superuser = CustomUser.objects.create_superuser(
+            username="patch-admin", email="patch-admin@test.com", password=TEST_PASSWORD  # nosec  # NOSONAR
+        )
+        cls.user = CustomUser.objects.create_user(
+            username="patch-user", password=TEST_PASSWORD, storage_quota=1000  # nosec  # NOSONAR
+        )
+        cls.victim = CustomUser.objects.create_user(
+            username="patch-victim", password=TEST_PASSWORD
+        )  # nosec  # NOSONAR
+        cls.user_token = create_api_token(cls.user, name="Test Token")
+
+    def patch(self, body, url=None, **kwargs):
+        url = url or reverse("api:current-user")
+        return self.client.patch(url, data=json.dumps(body), content_type="application/json", **kwargs)
+
+    def auth(self):
+        return {"HTTP_AUTHORIZATION": f"Bearer {self.user_token}"}
+
+    def test_user_can_update_own_preferences(self):
+        response = self.patch(
+            {"first_name": "Pat", "timezone": "UTC", "remove_exif": True, "default_file_private": True}, **self.auth()
+        )
+        self.assertEqual(response.status_code, 200)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.first_name, "Pat")
+        self.assertEqual(self.user.timezone, "UTC")
+        self.assertTrue(self.user.remove_exif)
+        self.assertTrue(self.user.default_file_private)
+
+    def test_invalid_choice_rejected(self):
+        response = self.patch({"timezone": "Not/AZone"}, **self.auth())
+        self.assertEqual(response.status_code, 400)
+
+    def test_user_cannot_change_quota_or_usage(self):
+        self.patch({"storage_quota": 0, "storage_usage": 0}, **self.auth())
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.storage_quota, 1000)
+
+    def test_user_cannot_escalate(self):
+        self.patch({"is_superuser": True, "is_staff": True}, **self.auth())
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_superuser)
+        self.assertFalse(self.user.is_staff)
+
+    def test_id_or_pk_cannot_retarget_another_user(self):
+        for key in ("id", "pk"):
+            with self.subTest(key=key):
+                self.patch({key: self.victim.id, "username": "hijacked", "first_name": "x"}, **self.auth())
+                self.victim.refresh_from_db()
+                self.assertEqual(self.victim.username, "patch-victim")
+                self.assertTrue(self.victim.check_password(TEST_PASSWORD))
+                self.user.refresh_from_db()
+                self.assertEqual(self.user.username, "patch-user")
+
+    def test_user_cannot_change_password_via_api(self):
+        response = self.patch({"password": "N3w-Passw0rd!"}, **self.auth())  # nosec  # NOSONAR
+        self.assertEqual(response.status_code, 403)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(TEST_PASSWORD))
+
+    def test_user_cannot_patch_other_user(self):
+        response = self.patch(
+            {"first_name": "x"}, url=reverse("api:user", kwargs={"user_id": self.victim.id}), **self.auth()
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_superuser_can_set_quota_and_password(self):
+        self.client.force_login(self.superuser)
+        url = reverse("api:user", kwargs={"user_id": self.victim.id})
+        response = self.patch({"storage_quota": "1 GB", "password": "N3w-Passw0rd!"}, url=url)  # nosec  # NOSONAR
+        self.assertEqual(response.status_code, 200)
+        self.victim.refresh_from_db()
+        self.assertGreater(self.victim.storage_quota, 0)
+        self.assertTrue(self.victim.check_password("N3w-Passw0rd!"))  # nosec  # NOSONAR
+        response = self.patch({"storage_quota": "not-a-size"}, url=url)
+        self.assertEqual(response.status_code, 400)
+
+
+class AlbumListingFollowupsTestCase(TestCase):
+    """Upload album gate, album membership edits, cache invalidation and websocket payloads."""
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.owner = CustomUser.objects.create_user(username="fu-owner", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.other = CustomUser.objects.create_user(username="fu-other", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.drop_box = Albums.objects.create(user=cls.owner, name="fu-drop", public_uploads=True)
+        cls.private_album = Albums.objects.create(user=cls.owner, name="fu-private", private=True)
+
+    def setUp(self):
+        site_settings = SiteSettings.objects.settings()
+        site_settings.pub_load = False
+        site_settings.per_album_public_uploads = True
+        site_settings.save()
+
+    def upload(self, data=None, **headers):
+        payload = {"file": SimpleUploadedFile("fu.txt", b"hello", content_type="text/plain"), **(data or {})}
+        return self.client.post(reverse("api:upload"), payload, headers=headers)
+
+    def test_empty_post_album_cannot_borrow_header_album_gate(self):
+        before = Files.objects.count()
+        response = self.upload({"albums": ""}, albums=str(self.drop_box.id))
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(Files.objects.count(), before)
+
+    def test_mixed_case_post_album_cannot_borrow_header_album_gate(self):
+        response = self.upload({"Albums": str(self.private_album.id)}, albums=str(self.drop_box.id))
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(self.private_album.files_set.exists())
+
+    def test_public_upload_into_drop_box_still_works(self):
+        response = self.upload({"albums": str(self.drop_box.id)})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(self.drop_box.files_set.exists())
+
+    def test_set_albums_keeps_memberships_editor_cannot_manage(self):
+        own_album = Albums.objects.create(user=self.other, name="fu-own")
+        file = Files.objects.create(user=self.other, name="fu-b.txt", file="fu-b.txt", mime="text/plain")
+        file.albums.add(self.drop_box)
+        self.client.force_login(self.other)
+        response = self.client.post(
+            reverse("api:files-edit"),
+            data=json.dumps({"ids": [file.id], "albums": [own_album.id, self.drop_box.id]}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(file.albums.all()), {own_album, self.drop_box})
+
+    def test_album_save_schedules_files_cache_clear(self):
+        from unittest import mock
+
+        from home.tasks import clear_files_cache
+
+        with mock.patch("home.signals.debounce") as debounce:
+            self.private_album.password = "changed"  # nosec  # NOSONAR
+            self.private_album.save()
+        self.assertIn(clear_files_cache, [c.args[0] for c in debounce.call_args_list])
+
+    def test_websocket_private_files_schedules_files_cache_clear(self):
+        from unittest import mock
+
+        from home.tasks import clear_files_cache
+
+        file = Files.objects.create(user=self.owner, name="fu-c.txt", file="fu-c.txt", mime="text/plain")
+        consumer = HomeConsumer()
+        consumer.scope = {"user": self.owner}
+        with mock.patch("home.consumers.debounce") as debounce:
+            consumer.private_files(user_id=self.owner.id, pks=[file.id], private=True)
+        debounce.assert_called_with(clear_files_cache, "debounce.clear_files_cache")
+
+    def test_file_update_websocket_payload_has_password_flag(self):
+        from unittest import mock
+
+        file = Files.objects.create(user=self.owner, name="fu-d.txt", file="fu-d.txt", mime="text/plain")
+        with mock.patch("home.signals.update_file_websocket") as task:
+            file.password = "x"  # nosec  # NOSONAR
+            file.save(update_fields=["password"])
+            self.assertTrue(task.apply_async.call_args.kwargs["args"][0]["has_password"])
+            file.password = ""  # nosec  # NOSONAR
+            file.save(update_fields=["password"])
+            self.assertFalse(task.apply_async.call_args.kwargs["args"][0]["has_password"])
+
+
+class AlbumDetailAccessTestCase(TestCase):
+    """GET /api/album/<id> applies the album gate and never leaks the password to non-owners."""
+
+    ALBUM_PW = "AlbumDetail-SENTINEL"  # nosec  # NOSONAR
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.owner = CustomUser.objects.create_user(username="album-owner", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.other = CustomUser.objects.create_user(username="album-other", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.superuser = CustomUser.objects.create_superuser(
+            username="album-admin", email="album-admin@test.com", password=TEST_PASSWORD  # nosec  # NOSONAR
+        )
+        cls.private_album = Albums.objects.create(user=cls.owner, name="private", private=True)
+        cls.private_pw_album = Albums.objects.create(
+            user=cls.owner, name="private-pw", private=True, password=cls.ALBUM_PW
+        )
+        cls.pw_album = Albums.objects.create(user=cls.owner, name="locked", password=cls.ALBUM_PW)
+        cls.public_album = Albums.objects.create(user=cls.owner, name="public")
+
+    def get(self, album, **params):
+        return self.client.get(reverse("api:album-id", kwargs={"album_id": album.id}), params)
+
+    def assert_no_password(self, response):
+        self.assertNotIn(self.ALBUM_PW, response.content.decode())
+
+    def test_non_owner_private_album_404(self):
+        self.client.force_login(self.other)
+        self.assertEqual(self.get(self.private_album).status_code, 404)
+        # ?id= form too
+        response = self.client.get(reverse("api:album"), {"id": self.private_album.id})
+        self.assertEqual(response.status_code, 404)
+
+    def test_non_owner_password_album_requires_password(self):
+        self.client.force_login(self.other)
+        for album in (self.pw_album, self.private_pw_album):
+            with self.subTest(album=album.name):
+                response = self.get(album)
+                self.assertEqual(response.status_code, 403)
+                self.assert_no_password(response)
+                self.assertEqual(self.get(album, password="wrong").status_code, 403)  # nosec
+                response = self.get(album, password=self.ALBUM_PW)
+                self.assertEqual(response.status_code, 200)
+                self.assert_no_password(response)
+                self.assertTrue(response.json()["has_password"])
+
+    def test_non_owner_public_album_ok(self):
+        self.client.force_login(self.other)
+        response = self.get(self.public_album)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["name"], "public")
+
+    def test_owner_sees_password(self):
+        self.client.force_login(self.owner)
+        response = self.get(self.pw_album)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["password"], self.ALBUM_PW)
+
+    def test_superuser_reads_any_album_without_password_value(self):
+        self.client.force_login(self.superuser)
+        for album in (self.private_album, self.pw_album):
+            with self.subTest(album=album.name):
+                response = self.get(album)
+                self.assertEqual(response.status_code, 200)
+                self.assert_no_password(response)
+
+    def test_anonymous_rejected(self):
+        self.assertIn(self.get(self.public_album).status_code, (401, 403))
+
+    def test_superuser_patch_response_hides_password(self):
+        self.client.force_login(self.superuser)
+        response = self.client.patch(
+            reverse("api:album-id", kwargs={"album_id": self.pw_album.id}),
+            data=json.dumps({"description": "x"}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assert_no_password(response)
+
+
+class _AccessFixtureMixin:
+    """Owner/other users, albums with each visibility, and files in all of them."""
+
+    FILE_PW = "FilePass-SENTINEL2"  # nosec  # NOSONAR
+    ALBUM_PW = "AlbumPass-SENTINEL2"  # nosec  # NOSONAR
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.owner = CustomUser.objects.create_user(username="carol", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.other = CustomUser.objects.create_user(username="dave", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.private_album = Albums.objects.create(user=cls.owner, name="hidden", private=True)
+        cls.password_album = Albums.objects.create(user=cls.owner, name="locked", password=cls.ALBUM_PW)
+        cls.public_album = Albums.objects.create(user=cls.owner, name="shared")
+
+        def make(name, **kwargs):
+            return Files.objects.create(user=cls.owner, name=name, file=name, mime="text/plain", **kwargs)
+
+        cls.public_file = make("r-public.txt")
+        cls.private_file = make("r-private.txt", private=True)
+        cls.pw_file = make("r-pw.txt", password=cls.FILE_PW)
+        for album in (cls.private_album, cls.password_album, cls.public_album):
+            album.files_set.add(cls.public_file, cls.private_file, cls.pw_file)
+
+    def setUp(self):
+        from django.core.cache import cache as _cache
+
+        _cache.clear()
+
+
+class RandomAlbumAccessTestCase(_AccessFixtureMixin, TestCase):
+    """/api/random/album/ uses the same gate as the album file listing."""
+
+    def random(self, album, **params):
+        return self.client.get(reverse("api:random-album", kwargs={"user_album": str(album.id)}), params)
+
+    def picked(self, response):
+        self.assertEqual(response.status_code, 302)
+        return response["Location"].rsplit("/", 1)[-1]
+
+    def test_anonymous_private_album_404(self):
+        self.assertEqual(self.random(self.private_album).status_code, 404)
+
+    def test_non_owner_private_album_404(self):
+        self.client.force_login(self.other)
+        self.assertEqual(self.random(self.private_album).status_code, 404)
+
+    def test_password_album_requires_password(self):
+        self.assertEqual(self.random(self.password_album).status_code, 403)
+        self.assertEqual(self.random(self.password_album, password=WRONG_PASSWORD).status_code, 403)
+        for _ in range(10):
+            self.assertEqual(self.picked(self.random(self.password_album, password=self.ALBUM_PW)), "r-public.txt")
+
+    def test_public_album_only_offers_open_files_to_non_owners(self):
+        for _ in range(10):
+            self.assertEqual(self.picked(self.random(self.public_album)), "r-public.txt")
+        self.client.force_login(self.other)
+        for _ in range(10):
+            self.assertEqual(self.picked(self.random(self.public_album)), "r-public.txt")
+
+    def test_owner_gets_any_file(self):
+        self.client.force_login(self.owner)
+        names = {self.picked(self.random(album)) for album in (self.private_album,) for _ in range(40)}
+        self.assertEqual(names, {"r-public.txt", "r-private.txt", "r-pw.txt"})
+
+    def test_user_album_by_name_route(self):
+        url = reverse("api:random-user-album", kwargs={"user_album": "carol", "idname": "shared"})
+        self.assertEqual(self.picked(self.client.get(url)), "r-public.txt")
+        url = reverse("api:random-user-album", kwargs={"user_album": "carol", "idname": "hidden"})
+        self.assertEqual(self.client.get(url).status_code, 404)
+
+    def test_exhausted_album_max_views(self):
+        Albums.objects.filter(pk=self.public_album.pk).update(maxv=2, view=2)
+        self.assertEqual(self.random(self.public_album).status_code, 403)
+        self.client.force_login(self.owner)
+        self.assertEqual(self.random(self.public_album).status_code, 302)
+
+
+class AlbumMaxViewsApiTestCase(_AccessFixtureMixin, TestCase):
+    """Albums.maxv applies to the file-list API, not only the gallery page."""
+
+    def list_album(self, album):
+        return self.client.get(reverse("api:files-amount", kwargs={"page": 1, "count": 100}), {"album": album.id})
+
+    def test_exhausted_album_blocks_new_viewers(self):
+        Albums.objects.filter(pk=self.public_album.pk).update(maxv=1, view=1)
+        self.assertEqual(self.list_album(self.public_album).status_code, 403)
+        self.client.force_login(self.other)
+        self.assertEqual(self.list_album(self.public_album).status_code, 403)
+
+    def test_owner_exempt(self):
+        Albums.objects.filter(pk=self.public_album.pk).update(maxv=1, view=5)
+        self.client.force_login(self.owner)
+        self.assertEqual(self.list_album(self.public_album).status_code, 200)
+
+    def test_gallery_session_keeps_access_after_last_view(self):
+        Albums.objects.filter(pk=self.public_album.pk).update(maxv=1, view=0)
+        page = self.client.get(reverse("home:files"), {"album": self.public_album.id})
+        self.assertEqual(page.status_code, 200)
+        self.public_album.refresh_from_db()
+        self.assertEqual(self.public_album.view, 1)
+        # the gallery's own file-list fetch must still work for this session
+        self.assertEqual(self.list_album(self.public_album).status_code, 200)
+
+    def test_under_limit_allowed(self):
+        Albums.objects.filter(pk=self.public_album.pk).update(maxv=3, view=1)
+        self.assertEqual(self.list_album(self.public_album).status_code, 200)
+
+
+class StreamCommandsVisibilityTestCase(TestCase):
+    """/api/stream/commands/ applies the live page's visibility gate."""
+
+    STREAM_PW = "StreamPass-SENTINEL"  # nosec  # NOSONAR
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.owner = CustomUser.objects.create_user(username="erin", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.other = CustomUser.objects.create_user(username="frank", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        Stream.objects.create(name="pub", title="Pub Title", description="Pub Desc", user=cls.owner)
+        Stream.objects.create(name="priv", title="Priv Title", description="Priv Desc", user=cls.owner, public=False)
+        Stream.objects.create(
+            name="pw", title="Pw Title", description="Pw Desc", user=cls.owner, password=cls.STREAM_PW
+        )
+
+    def commands(self, name, **params):
+        return self.client.get(reverse("api:stream-commands", kwargs={"name": name}), params)
+
+    def test_public_stream_anonymous(self):
+        r = self.commands("pub")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["title"], "Pub Title")
+        self.assertEqual(r.json()["description"], "Pub Desc")
+
+    def test_private_stream_hidden_from_anonymous(self):
+        r = self.commands("priv")
+        self.assertEqual(r.status_code, 404)
+        self.assertNotIn("Priv Title", r.content.decode())
+
+    def test_private_stream_visible_to_logged_in_user(self):
+        self.client.force_login(self.other)
+        r = self.commands("priv")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["title"], "Priv Title")
+
+    def test_password_stream_metadata_needs_password(self):
+        r = self.commands("pw")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["title"], "")
+        self.assertEqual(r.json()["description"], "")
+        self.assertIn("commands", r.json())
+        self.assertEqual(self.commands("pw", password=WRONG_PASSWORD).json()["title"], "")
+        r = self.commands("pw", password=self.STREAM_PW)
+        self.assertEqual(r.json()["title"], "Pw Title")
+        self.assertEqual(r.json()["description"], "Pw Desc")
+
+    def test_password_stream_owner_sees_metadata(self):
+        self.client.force_login(self.owner)
+        self.assertEqual(self.commands("pw").json()["title"], "Pw Title")

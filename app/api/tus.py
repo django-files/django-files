@@ -189,10 +189,9 @@ def _resolve_user(headers: dict, metadata: dict):
     # uploads — sitewide, or for the specific album this upload targets —
     # fall back to the shared anonymous account, the same identity
     # api.views.upload_view assigns public XHR uploads.
-    # metadata overrides headers in parse_headers (keys lowercased), so gate on
-    # the same value the upload will actually be attached to
-    lowered_meta = {k.lower(): v for k, v in metadata.items()}
-    target_album = lowered_meta.get("albums") or headers.get("albums")
+    from api.views import upload_target_album  # local import, as in _pre_create
+
+    target_album = upload_target_album(headers, metadata)
     if SiteSettings.objects.settings().pub_load or album_allows_public_upload(target_album):
         user, _ = CustomUser.objects.get_or_create(username="anonymous", defaults={"first_name": "Anonymous"})
         return user

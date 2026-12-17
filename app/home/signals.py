@@ -89,6 +89,8 @@ def files_post_save_signal(sender, instance, **kwargs):
         log.info("files_post_save_signal, %s, %s, %s", sender, instance, kwargs)
         # clear_files_cache.delay()
         data = model_to_dict(instance, exclude=["file", "info", "exif", "date", "edit", "meta", "thumb", "albums"])
+        # list/gallery rows key the password icon on has_password (see extract_files)
+        data["has_password"] = bool(instance.password)
         update_fields = list(kwargs["update_fields"]) if kwargs.get("update_fields") else []
         log.debug("update_fields: %s", update_fields)
         update_file_websocket.apply_async(args=[data, instance.user.id, update_fields], priority=0)
@@ -132,6 +134,8 @@ def albums_post_save_signal(sender, instance, created, **kwargs):
 @receiver(post_delete, sender=Albums)
 def clear_albums_cache_signal(sender, instance, **kwargs):
     debounce(clear_albums_cache, "debounce.clear_albums_cache")
+    # album privacy/password gates the cached /api/files/?album= listings too
+    debounce(clear_files_cache, "debounce.clear_files_cache")
 
 
 @receiver(pre_delete, sender=Albums)

@@ -4,7 +4,7 @@ from fractions import Fraction
 from urllib.parse import quote, urlparse
 
 import markdown
-from api.views import auth_from_token, parse_expire, process_file_upload
+from api.views import auth_from_token, ip_rate_limit, parse_expire, process_file_upload
 from django.conf import settings as django_settings
 from django.contrib import messages
 from django.contrib.auth import login
@@ -18,6 +18,7 @@ from django.http import (
 )
 from django.shortcuts import get_object_or_404, redirect, render, reverse
 from django.utils import timezone
+from django.utils.crypto import constant_time_compare
 from django.views.decorators.cache import cache_control, cache_page
 from django.views.decorators.common import no_append_slash
 from django.views.decorators.csrf import csrf_exempt
@@ -55,6 +56,7 @@ _ORDERING_LABELS = {
     "-exif_date": "Taken",
 }
 _404_TEMPLATE = "error/404.html"
+_403_TEMPLATE = "error/403.html"
 
 CODE_MIMES = frozenset(
     [
@@ -124,7 +126,7 @@ def _stream_password_gate(request, stream, is_owner):
     if not stream.password or is_owner:
         return None
     supplied = request.GET.get("password")
-    if supplied == stream.password:
+    if _password_matches(supplied, stream.password):
         return None
     if supplied is not None:
         messages.warning(request, "Invalid Password!")
@@ -229,6 +231,47 @@ def stats_view(request):
     return render(request, "stats.html")
 
 
+def _password_matches(supplied, expected) -> bool:
+    """Constant-time check of a user-supplied password; a missing value never matches."""
+    return supplied is not None and constant_time_compare(supplied, expected or "")
+
+
+def _album_reachable_by_name(request, album, supplied) -> bool:
+    """
+    Whether a non-owner may resolve someone else's album by name. Mirrors the
+    album gate (api.views._album_files_queryset): private albums need a password
+    and a logged-in viewer, and password albums need the right password, so a
+    name lookup never reveals an album id the caller could not open anyway.
+    """
+    if request.user.is_superuser:
+        return True
+    if album.private and (not request.user.is_authenticated or not album.password):
+        return False
+    return not album.password or _password_matches(supplied, album.password)
+
+
+def _album_name_redirect(request, name):
+    """
+    /files/?album=<name> deep link: redirect to the album id. Album names are
+    only unique per user, so the requesting user's own album wins; otherwise
+    the name must identify exactly one album the caller can open.
+    """
+    supplied = request.GET.get("password")
+    album = None
+    if request.user.is_authenticated:
+        album = Albums.objects.filter(user=request.user, name=name).first()
+    if album is None:
+        matches = [a for a in Albums.objects.filter(name=name) if _album_reachable_by_name(request, a, supplied)]
+        if len(matches) != 1:
+            return render(request, _404_TEMPLATE, status=404)
+        album = matches[0]
+    url = f"{request.path}?album={album.id}"
+    if supplied and album.password and album.user_id != request.user.id:
+        # carry the password through so handle_lock doesn't prompt again
+        url += f"&password={quote(supplied)}"
+    return HttpResponseRedirect(url)
+
+
 def files_view(request):
     """
     View  /files/ or /gallery/
@@ -256,8 +299,7 @@ def files_view(request):
         if isinstance(album, int):
             album = get_object_or_404(Albums.objects.select_related("user"), id=album)
         elif isinstance(album, str):
-            album = get_object_or_404(Albums, name=album, password=request.GET.get("password"))
-            return HttpResponseRedirect(f"{request.path}?album={album.id}")
+            return _album_name_redirect(request, album)
         else:
             return HttpResponseNotFound()
         if (request.user.is_authenticated and request.user == album.user) or request.user.is_superuser:
@@ -284,8 +326,9 @@ def files_view(request):
             return lock
         session_view = request.session.get(f"view_album_{album.id}", True)
         log.debug(f"User {request.user} has not viewed album {album.name}: {session_view}")
-        if session_view:
-            if album.maxv and album.maxv <= album.view and album.user != request.user:
+        # owners/superusers are exempt from max views and don't use them up
+        if session_view and not is_owner_or_superuser(request, album):
+            if album.maxv and album.maxv <= album.view:
                 return render(request, "error/403.html", status=403)
             request.session[f"view_album_{album.id}"] = False
             Albums.objects.filter(pk=album.id).update(view=F("view") + 1)
@@ -648,40 +691,45 @@ def delete_short_ajax(request, pk):
     return HttpResponse(status=204)
 
 
+def _check_password_response(request, obj):
+    if not _password_matches(request.POST.get("password"), obj.password):
+        return HttpResponse(status=401)
+    return HttpResponse(status=200)
+
+
+# Unlock forms submit once per attempt; 10/min per IP leaves room for typos
+# while making guessing impractical. Each endpoint has its own counter.
+UNLOCK_ATTEMPT_RATE = "10/m"
+
+
 @require_http_methods(["POST"])
+@ip_rate_limit(UNLOCK_ATTEMPT_RATE)
 def check_password_file_ajax(request, pk):
     """
     View  /ajax/check_password/file/<int:pk>/
     """
     log.debug("check_password_file_ajax: %s", pk)
-    file = get_object_or_404(Files, pk=pk)
-    if file.password != request.POST.get("password"):
-        return HttpResponse(status=401)
-    return HttpResponse(status=200)
+    return _check_password_response(request, get_object_or_404(Files, pk=pk))
 
 
 @require_http_methods(["POST"])
+@ip_rate_limit(UNLOCK_ATTEMPT_RATE)
 def check_password_album_ajax(request, pk):
     """
     View  /ajax/check_password/album/<int:pk>/
     """
-    log.info("check_password_album_ajax: %s", pk)
-    file = get_object_or_404(Albums, pk=pk)
-    if file.password != request.POST.get("password"):
-        return HttpResponse(status=401)
-    return HttpResponse(status=200)
+    log.debug("check_password_album_ajax: %s", pk)
+    return _check_password_response(request, get_object_or_404(Albums, pk=pk))
 
 
 @require_http_methods(["POST"])
+@ip_rate_limit(UNLOCK_ATTEMPT_RATE)
 def check_password_stream_ajax(request, name):
     """
     View  /ajax/check_password/stream/<str:name>/
     """
     log.debug("check_password_stream_ajax: %s", name)
-    stream = get_object_or_404(Stream, name=name)
-    if stream.password != request.POST.get("password"):
-        return HttpResponse(status=401)
-    return HttpResponse(status=200)
+    return _check_password_response(request, get_object_or_404(Stream, name=name))
 
 
 @no_append_slash
@@ -707,7 +755,9 @@ def raw_redirect_view(request, filename):
             response["Location"] = site_settings["site_url"] + file.get_gallery_url()
         return response
     session_view = request.session.get(f"view_{file.name}", True)
-    url = file.get_url(session_view, request.GET.get("download", False))
+    if file_views_exhausted(request, file, session_view):
+        return render(request, _403_TEMPLATE, status=403)
+    url = file.get_url(counts_as_view(request, file, session_view), request.GET.get("download", False))
     if session_view:
         request.session[f"view_{file.name}"] = False
     response["Location"] = url
@@ -758,17 +808,20 @@ def url_route_view(request, filename):
     ctx = {
         "file": file,
         "render": file.mime.split("/", 1)[0],
-        "static_url": file.get_url(view=session_view),
         "static_meta_url": file.get_meta_static_url(site_url),
         "file_avatar_url": file.user.get_avatar_url(),
         "full_context": request.user.is_authenticated and (request.user == file.user or request.user.is_superuser),
         # no password here: the locked/unlock page renders this ctx too
         "native_app_arg": f"djangofiles://preview/?url={site_url}&file_name={quote(file.name)}&file_id={file.id}",
     }
-    if session_view:
-        request.session[f"view_{file.name}"] = False
     if lock := handle_lock(request, ctx=ctx):
         return lock
+    if file_views_exhausted(request, file, session_view):
+        return render(request, _403_TEMPLATE, status=403)
+    # only count the view (and sign the content URL) once access is granted
+    ctx["static_url"] = file.get_url(view=counts_as_view(request, file, session_view))
+    if session_view:
+        request.session[f"view_{file.name}"] = False
     if file.password:
         # past the lock: viewer is the owner or already supplied the password
         ctx["native_app_arg"] += f"&file_password={quote(file.password)}"
@@ -830,10 +883,31 @@ def handle_lock(request, ctx):
     if obj.private and (request.user != obj.user) and (obj.password is None or obj.password == ""):  # nosec
         return render(request, _404_TEMPLATE, context=ctx, status=404)
     if obj.password and (request.user != obj.user):
-        if (supplied_password := (request.GET.get("password"))) != obj.password:
+        supplied_password = request.GET.get("password")
+        if not _password_matches(supplied_password, obj.password):
             if supplied_password is not None:
                 messages.warning(request, "Invalid Password!")
             return render(request, "embed/password.html", context=ctx, status=403)
+
+
+def is_owner_or_superuser(request, obj) -> bool:
+    return request.user.is_superuser or (request.user.is_authenticated and request.user.id == obj.user_id)
+
+
+def counts_as_view(request, file, session_view) -> bool:
+    """A view is counted once per session, and never for the owner or a superuser."""
+    return bool(session_view) and not is_owner_or_superuser(request, file)
+
+
+def file_views_exhausted(request, file, session_view) -> bool:
+    """
+    True when a non-owner may no longer open the file because its max views
+    (Files.maxv, 0 = unlimited) are used up. Like the album gallery, a session
+    that already counted its view keeps access, and owners/superusers are exempt.
+    """
+    if not file.maxv or file.view < file.maxv or not session_view:
+        return False
+    return not is_owner_or_superuser(request, file)
 
 
 def extract_gps_decimal(gps_info: dict):

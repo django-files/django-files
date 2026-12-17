@@ -29,10 +29,12 @@ from django.contrib.auth.decorators import login_required
 from django.contrib.sessions.backends.base import VALID_KEY_CHARS
 from django.contrib.sessions.backends.cache import SessionStore
 from django.core.cache import cache
+from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.core.signing import TimestampSigner
 from django.db.models import Count, Max, Q, QuerySet, Sum
 from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import Length
 from django.forms.models import model_to_dict
 from django.http import HttpResponse, HttpResponseNotAllowed, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render, reverse
@@ -348,9 +350,7 @@ def upload_view(request):
     log.debug(redact_log(post))
     log.debug(request.FILES)
     site_settings = SiteSettings.objects.settings()
-    # POST fields override headers in parse_headers, so gate on the same value
-    # the upload will actually be attached to
-    target_album = post.get("albums") or request.headers.get("albums")
+    target_album = upload_target_album(request.headers, post)
     if not request.user.is_authenticated:
         if not (site_settings.pub_load or album_allows_public_upload(target_album)):
             return JsonResponse({"error": "Public uploads are disabled."}, status=403)
@@ -484,12 +484,18 @@ def _handle_update_album(request, album_id):
     if "expire" in data:
         album.expr = data_or_header(request, data, "expire")
     album.save()
-    return JsonResponse(extract_albums([album])[0])
+    return JsonResponse(extract_albums([album], user_id=request.user.id)[0])
 
 
 def _handle_get_album(request, album_id):
     album = get_object_or_404(Albums, id=album_id if album_id else request.GET.get("id"))
-    return JsonResponse(extract_albums([album])[0])
+    if not (request.user.is_superuser or album.user_id == request.user.id):
+        # same gate as the album gallery / file listing (home.views.handle_lock)
+        if album.private and not album.password:
+            return JsonResponse({"error": ERROR_NOT_FOUND}, status=404)
+        if album.password and not constant_time_compare(request.GET.get("password", ""), album.password):
+            return JsonResponse({"error": "Album password required."}, status=403)
+    return JsonResponse(extract_albums([album], user_id=request.user.id)[0])
 
 
 @csrf_exempt
@@ -537,9 +543,12 @@ def random_album(request, user_album: str, idname: str = ""):
     try:
         album = get_object_or_404(Albums, **kwargs)
         log.debug("random_album: %s: %s: %s", request.method, album.name, album.private)
-        if not request.user.is_authenticated and album.private:
-            return HttpResponse(status=404)
-        files = Files.objects.filter(albums__id=album.id)
+        files, error = _album_files_queryset(request, album.id)
+        if error:
+            return error
+        if not _is_album_owner(request, album):
+            # never pick a file the redirect would only bounce to an unlock page
+            files = files.alias(password_length=Length("password")).filter(password_length=0)
         file = random.choice(files)
         url = reverse("home:url-raw-redirect", kwargs={"filename": file.name})
         log.debug("url: %s", url)
@@ -561,6 +570,10 @@ def invites_view(request):
     View  /api/invites/
     """
     log.debug("%s - invites_view: is_secure: %s", request.method, request.is_secure())
+    # invites can grant superuser and arbitrary quotas; managed from the
+    # superuser-only site settings page, same gate as invite_detail_view
+    if not request.user.is_superuser:
+        return JsonResponse({"error": "Access Denied"}, status=403)
     if request.method == "POST":
         log.debug("request.headers: %s", request.headers)
         data = get_json_body(request)
@@ -1027,6 +1040,22 @@ def recent_view(request):
         return JsonResponse({"error": f"{error}"}, status=400)
 
 
+def _is_album_owner(request, album) -> bool:
+    return request.user.is_superuser or (request.user.is_authenticated and request.user.id == album.user_id)
+
+
+def album_views_exhausted(request, album) -> bool:
+    """
+    True when a non-owner may no longer open the album because its max views
+    are used up. Mirrors the gallery page (home.views.files_view): a session
+    that already counted its view of the album keeps access, so the gallery's
+    own follow-up file-list requests still work after the last allowed view.
+    """
+    if not album.maxv or album.view < album.maxv:
+        return False
+    return request.session.get(f"view_album_{album.id}", True) is not False
+
+
 def _album_files_queryset(request, album_ref):
     """
     Files in an album, gated the same way as the album gallery page
@@ -1039,12 +1068,14 @@ def _album_files_queryset(request, album_ref):
     except (TypeError, ValueError, Albums.DoesNotExist):
         return None, JsonResponse({"error": "Album not found."}, status=404)
     qs = Files.objects.filtered_request(request, albums__id=album.id)
-    if request.user.is_superuser or (request.user.is_authenticated and request.user.id == album.user_id):
+    if _is_album_owner(request, album):
         return qs, None
     if album.private and (not request.user.is_authenticated or not album.password):
         return None, JsonResponse({"error": "Album not found."}, status=404)
     if album.password and not constant_time_compare(request.GET.get("password", ""), album.password):
         return None, JsonResponse({"error": "Album password required."}, status=403)
+    if album_views_exhausted(request, album):
+        return None, JsonResponse({"error": "Album view limit reached."}, status=403)
     visible = Q(private=False)
     if request.user.is_authenticated:
         visible |= Q(user_id=request.user.id)
@@ -1202,7 +1233,10 @@ def set_albums(queryset: QuerySet, album_ids: List[int], user) -> int:
     count = 0
     if albums:
         for obj in queryset:
-            obj.albums.set(albums)
+            # memberships in albums the editor can't manage (e.g. a file the
+            # editor uploaded into someone else's public-uploads album) stay put
+            kept = [] if user.is_superuser else list(obj.albums.exclude(user=user))
+            obj.albums.set([*albums, *kept])
             count += 1
     log.debug("count: %s", count)
     return count
@@ -2117,6 +2151,20 @@ def stream_subscribers_view(request, name):
     return JsonResponse({"count": count})
 
 
+def _stream_public_meta(request, stream, is_owner) -> dict:
+    """
+    Title/description for stream_commands_view. Password-protected streams only
+    reveal them to the owner or a caller supplying ?password=; everyone else
+    gets blanks so the response keeps its shape (chat commands still work).
+    """
+    unlocked = (
+        is_owner or not stream.password or constant_time_compare(request.GET.get("password", ""), stream.password)
+    )
+    if not unlocked:
+        return {"title": "", "description": ""}
+    return {"title": stream.title or "", "description": stream.description or ""}
+
+
 @csrf_exempt
 @require_http_methods(["GET"])
 @auth_from_token(no_fail=True)
@@ -2136,6 +2184,10 @@ def stream_commands_view(request, name):
     user = request.user
     is_authenticated = bool(getattr(user, "is_authenticated", False) and user.pk)
     is_owner = is_authenticated and (user == stream.user or getattr(user, "is_superuser", False))
+    # same visibility gate as the live page: private streams are hidden from anonymous visitors
+    if not stream.public and not is_authenticated:
+        return JsonResponse({"error": STREAM_NOT_FOUND_ERROR}, status=404)
+    meta = _stream_public_meta(request, stream, is_owner)
 
     commands = []
 
@@ -2179,8 +2231,8 @@ def stream_commands_view(request, name):
     return JsonResponse(
         {
             "stream": name,
-            "title": stream.title or "",
-            "description": stream.description or "",
+            "title": meta["title"],
+            "description": meta["description"],
             "is_live": stream.is_live,
             "is_public": stream.public,  # model field is `public`
             "live_chat": stream.live_chat,
@@ -2321,6 +2373,15 @@ def get_json_body(request):
     except Exception as error:
         log.debug(error)
         return {}
+
+
+def upload_target_album(headers, fields: dict) -> Optional[str]:
+    """
+    The album ref an upload will actually be attached to. parse_headers lets
+    POST fields / tus metadata (any key case, even empty) override headers, so
+    public-upload gates must check this value, never the header on its own.
+    """
+    return parse_headers(headers, **fields).get("albums") or None
 
 
 def parse_headers(headers: dict, **kwargs) -> dict:
@@ -2614,6 +2675,31 @@ def user_view(request, user_id=None):
         return JsonResponse({"error": f"{error}"}, status=400)
 
 
+# Fields a user may change on their own account (same set as the account
+# settings page, settings.views.user_view).
+_USER_SELF_EDITABLE_FIELDS = frozenset(
+    {
+        "first_name",
+        "timezone",
+        "default_expire",
+        "default_color",
+        "nav_color_1",
+        "nav_color_2",
+        "remove_exif_geo",
+        "remove_exif",
+        "show_exif_preview",
+        "default_upload_name_format",
+        "user_avatar_choice",
+        "default_file_private",
+        "default_file_password",
+    }
+)
+# Additional fields only superusers may change (password handled separately).
+_USER_ADMIN_EDITABLE_FIELDS = frozenset(
+    {"storage_quota", "is_superuser", "is_staff", "is_active", "username", "email", "last_name"}
+)
+
+
 def _user_view_patch(request, target_user):
     """Apply a PATCH body to target_user; returns an error response or None."""
     data = get_json_body(request)
@@ -2621,25 +2707,28 @@ def _user_view_patch(request, target_user):
     if not data:
         return JsonResponse({"error": json_error_message}, status=400)
 
+    is_superuser = request.user.is_superuser
     if "password" in data:
+        if not is_superuser:
+            # mirrors settings.views.password_view: no token-based password changes
+            return JsonResponse({"error": "Change your password from the account settings page."}, status=403)
         target_user.set_password(data.pop("password"))
 
-    if not request.user.is_superuser:
-        sensitive_fields = ["authorization", "is_superuser", "is_staff", "password"]
-        for field in sensitive_fields:
-            data.pop(field, None)
-
-    if "storage_quota" in data:
+    if "storage_quota" in data and is_superuser:
         quota_bytes = human_read_to_byte(str(data["storage_quota"]))
         if not isinstance(quota_bytes, int):
             return JsonResponse({"error": "Invalid storage quota value."}, status=400)
         data["storage_quota"] = quota_bytes
 
+    allowed = _USER_SELF_EDITABLE_FIELDS | (_USER_ADMIN_EDITABLE_FIELDS if is_superuser else frozenset())
     for key, value in data.items():
-        if hasattr(target_user, key):
-            setattr(target_user, key, value)
-        else:
-            log.warning("Attempted to update non-existent field: %s", key)
+        if key not in allowed:
+            log.warning("user_view: ignoring non-editable field: %s", sanitize_log_value(key))
+            continue
+        try:
+            setattr(target_user, key, CustomUser._meta.get_field(key).clean(value, target_user))
+        except ValidationError as error:
+            return JsonResponse({"error": f"{key}: {' '.join(error.messages)}"}, status=400)
 
     target_user.save()
     log.debug("User updated successfully")

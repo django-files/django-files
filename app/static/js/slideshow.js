@@ -97,8 +97,11 @@ function resetSlideshow() {
 // eslint-disable-next-line no-unused-vars
 function slideshowCallback(data) {
     console.log(`%c slideshowCallback: data:`, 'color: Yellow', data)
+    // locked files have no thumb and their raw URL is password-gated
     const mediaFiles = data.files.filter(
-        (f) => f.mime?.startsWith('image/') || f.mime?.startsWith('video/')
+        (f) =>
+            !f.locked &&
+            (f.mime?.startsWith('image/') || f.mime?.startsWith('video/'))
     )
     for (const file of mediaFiles) {
         console.debug(`%c file:`, 'color: Lime', file)
