@@ -166,6 +166,7 @@ _TYPE_Q = {
 
 log = logging.getLogger("app")
 cache_seconds = 60 * 60 * 4
+_NATIVE_OAUTH_QUERY = "?state=iOSApp"
 
 json_error_message = "Error Parsing JSON Body"
 STREAM_NOT_FOUND_ERROR = "Stream not found."
@@ -1538,11 +1539,11 @@ def auth_methods(request):
     # provider redirect. A bare state=iOSApp on the callback has no nonce and
     # was a login-CSRF oracle; /oauth/<provider>/?state=iOSApp issues one.
     if site_settings.discord_client_id:
-        methods.append({"name": "discord", "url": site_url + reverse("oauth:discord") + "?state=iOSApp"})
+        methods.append({"name": "discord", "url": site_url + reverse("oauth:discord") + _NATIVE_OAUTH_QUERY})
     if site_settings.github_client_id:
-        methods.append({"name": "github", "url": site_url + reverse("oauth:github") + "?state=iOSApp"})
+        methods.append({"name": "github", "url": site_url + reverse("oauth:github") + _NATIVE_OAUTH_QUERY})
     if site_settings.google_client_id:
-        methods.append({"name": "google", "url": site_url + reverse("oauth:google") + "?state=iOSApp"})
+        methods.append({"name": "google", "url": site_url + reverse("oauth:google") + _NATIVE_OAUTH_QUERY})
     return JsonResponse({"authMethods": methods, "siteName": site_settings.site_title})
 
 

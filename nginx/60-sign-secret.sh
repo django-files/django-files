@@ -51,6 +51,8 @@ case "${record_secret}" in
         echo "RECORD_HOOK_SECRET must be non-empty and alphanumeric"
         exit 1
         ;;
+    *)
+        ;;
 esac
 sed "s/{{record_hook_secret}}/${record_secret}/g" -i /opt/nginx/record.conf
 

@@ -13,6 +13,7 @@ from oauth.models import CustomUser
 from settings.models import SiteSettings
 
 log = logging.getLogger("app")
+_HOME_URL_NAME = "home:index"
 
 # AbstractUser.username is max_length=150; keep headroom for a uniqueness suffix.
 _USERNAME_MAX = 150
@@ -116,7 +117,7 @@ def safe_redirect_target(request, candidate: str | None) -> str:
         require_https=request.is_secure(),
     ):
         return candidate
-    return reverse("home:index")
+    return reverse(_HOME_URL_NAME)
 
 
 def issue_oauth_state(request) -> str:
@@ -192,7 +193,7 @@ def get_next_url(request) -> str:
         log.debug("HTTP_REFERER in request.META: %s", request.META["HTTP_REFERER"])
         return safe_redirect_target(request, request.META["HTTP_REFERER"])
     log.info("----- get_next_url FAILED -----")
-    return reverse("home:index")
+    return reverse(_HOME_URL_NAME)
 
 
 def get_login_redirect_url(
@@ -209,7 +210,7 @@ def get_login_redirect_url(
         del request.session["login_redirect_url"]
         request.session.modified = True
         return safe_redirect_target(request, url)
-    return reverse("home:index")
+    return reverse(_HOME_URL_NAME)
 
 
 def is_super_id(_id):

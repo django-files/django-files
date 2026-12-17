@@ -105,26 +105,33 @@ def _safe_url(value: str) -> bool:
     return not _SCHEME_RE.match(compact)
 
 
+def _heading_allows_id(tag: str) -> bool:
+    return len(tag) == 2 and tag[0] == "h" and tag[1].isdigit()
+
+
+def _attr_value_ok(name: str, value: str) -> bool:
+    if name in _URL_ATTRS:
+        return _safe_url(value)
+    if name == "id":
+        return _ID_RE.match(value) is not None
+    if name == "align":
+        return _ALIGN_RE.match(value.strip()) is not None
+    if name in {"width", "height"}:
+        return _DIM_RE.match(value.strip()) is not None
+    if name == "style":
+        return _TEXT_ALIGN_RE.match(value.strip()) is not None
+    return True
+
+
 def _render_attrs(tag: str, attrs) -> str:
     allowed = set(_ALLOWED_ATTRS.get(tag, ()))
-    if tag.startswith("h") and tag[1:].isdigit():
+    if _heading_allows_id(tag):
         allowed.add("id")
     rendered = []
     for name, value in attrs:
         name = (name or "").lower()
-        if name not in allowed or value is None:
-            continue
-        if name in _URL_ATTRS and not _safe_url(value):
-            continue
-        if name == "id" and not _ID_RE.match(value):
-            continue
-        if name == "align" and not _ALIGN_RE.match(value.strip()):
-            continue
-        if name in {"width", "height"} and not _DIM_RE.match(value.strip()):
-            continue
-        if name == "style" and not _TEXT_ALIGN_RE.match(value.strip()):
-            continue
-        rendered.append(f' {name}="{html.escape(value, quote=True)}"')
+        if name in allowed and value is not None and _attr_value_ok(name, value):
+            rendered.append(f' {name}="{html.escape(value, quote=True)}"')
     return "".join(rendered)
 
 
