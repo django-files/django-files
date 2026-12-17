@@ -1087,6 +1087,24 @@ def _files_base_queryset(request, user):
     return None
 
 
+def _files_view_queryset(request):
+    """Base queryset for files_view: an album listing, or the requesting user's files. Returns (qs, error)."""
+    if album := request.GET.get("album"):
+        q, error = _album_files_queryset(request, album)
+        if error:
+            return None, error
+        return q.select_related("user").prefetch_related("albums", "tags__tag"), None
+    user = None
+    if request.user.is_superuser:
+        user = request.GET.get("user") or request.user.id
+    elif request.user.is_authenticated:
+        user = request.user.id
+    log.debug("user: %s", user)
+    if (q := _files_base_queryset(request, user)) is None:
+        return None, JsonResponse({"error": "Not Authenticated"}, status=401)
+    return q, None
+
+
 def _apply_search_filter(q, request):
     search = request.GET.get("search")
     if not search:
@@ -1108,21 +1126,9 @@ def files_view(request, page, count=25):
     View  /api/files/{page}/{count}/
     """
     log.debug("%s - files_page_view: %s", request.method, page)
-    user = None
-    if request.user.is_superuser:
-        user = request.GET.get("user") or request.user.id
-    elif request.user.is_authenticated:
-        user = request.user.id
-    log.debug("user: %s", user)
-    if album := request.GET.get("album"):
-        q, error = _album_files_queryset(request, album)
-        if error:
-            return error
-        q = q.select_related("user").prefetch_related("albums", "tags__tag")
-    else:
-        q = _files_base_queryset(request, user)
-    if q is None:
-        return JsonResponse({"error": "Not Authenticated"}, status=401)
+    q, error = _files_view_queryset(request)
+    if error:
+        return error
     q = _apply_search_filter(q, request)
     if privacy := request.GET.get("privacy"):
         q = q.filter(private=(privacy == "private"))

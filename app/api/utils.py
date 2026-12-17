@@ -116,7 +116,7 @@ def extract_files(q: Files.objects, viewer=None):
             # raw/preview still resolve, but only to the password-gated unlock page;
             # blank (not drop) the fields so row shape stays the same for the UI
             data.update(dict.fromkeys(_LOCKED_BLANK_STR_FIELDS, ""))
-            data.update(dict.fromkeys(_LOCKED_BLANK_JSON_FIELDS, {}))
+            data.update({field: {} for field in _LOCKED_BLANK_JSON_FIELDS})
         data["date"] = file.date
         albums = list(file.albums.all())
         data["albums"] = [a.id for a in albums]
