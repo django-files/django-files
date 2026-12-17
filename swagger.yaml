@@ -1308,11 +1308,16 @@ paths:
     patch:
       summary: Update Current User
       description: |
-        Updates fields on the authenticated user's profile. Any model field
-        may be supplied (e.g. `first_name`, `timezone`, `default_expire`,
-        `default_color`, `remove_exif`, `default_file_private`). `password`
-        sets a new password. Non-superusers cannot change `is_superuser`,
-        `is_staff`, or `authorization`. Returns the updated profile.
+        Updates fields on the authenticated user's profile. Editable fields:
+        `first_name`, `timezone`, `default_expire`, `default_color`,
+        `nav_color_1`, `nav_color_2`, `remove_exif_geo`, `remove_exif`,
+        `show_exif_preview`, `default_upload_name_format`,
+        `user_avatar_choice`, `default_file_private`, `default_file_password`.
+        Superusers may additionally set `storage_quota`, `is_superuser`,
+        `is_staff`, `is_active`, `username`, `email`, `last_name`, and
+        `password`; non-superusers get 403 for `password` (use the account
+        settings page). Other fields are ignored. Invalid values return 400.
+        Returns the updated profile.
       tags:
         - Users
       security:

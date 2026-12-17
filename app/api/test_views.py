@@ -1434,3 +1434,87 @@ class InvitePermissionsTestCase(TestCase):
         response = self.client.delete(reverse("api:invite-detail", kwargs={"invite_id": invite.id}))
         self.assertEqual(response.status_code, 403)
         self.assertTrue(UserInvites.objects.filter(id=invite.id).exists())
+
+
+class UserPatchFieldsTestCase(TestCase):
+    """PATCH /api/user/ only applies an explicit allowlist of fields."""
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.superuser = CustomUser.objects.create_superuser(
+            username="patch-admin", email="patch-admin@test.com", password=TEST_PASSWORD  # nosec  # NOSONAR
+        )
+        cls.user = CustomUser.objects.create_user(
+            username="patch-user", password=TEST_PASSWORD, storage_quota=1000  # nosec  # NOSONAR
+        )
+        cls.victim = CustomUser.objects.create_user(
+            username="patch-victim", password=TEST_PASSWORD
+        )  # nosec  # NOSONAR
+        cls.user_token = create_api_token(cls.user, name="Test Token")
+
+    def patch(self, body, url=None, **kwargs):
+        url = url or reverse("api:current-user")
+        return self.client.patch(url, data=json.dumps(body), content_type="application/json", **kwargs)
+
+    def auth(self):
+        return {"HTTP_AUTHORIZATION": f"Bearer {self.user_token}"}
+
+    def test_user_can_update_own_preferences(self):
+        response = self.patch(
+            {"first_name": "Pat", "timezone": "UTC", "remove_exif": True, "default_file_private": True}, **self.auth()
+        )
+        self.assertEqual(response.status_code, 200)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.first_name, "Pat")
+        self.assertEqual(self.user.timezone, "UTC")
+        self.assertTrue(self.user.remove_exif)
+        self.assertTrue(self.user.default_file_private)
+
+    def test_invalid_choice_rejected(self):
+        response = self.patch({"timezone": "Not/AZone"}, **self.auth())
+        self.assertEqual(response.status_code, 400)
+
+    def test_user_cannot_change_quota_or_usage(self):
+        self.patch({"storage_quota": 0, "storage_usage": 0}, **self.auth())
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.storage_quota, 1000)
+
+    def test_user_cannot_escalate(self):
+        self.patch({"is_superuser": True, "is_staff": True}, **self.auth())
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_superuser)
+        self.assertFalse(self.user.is_staff)
+
+    def test_id_or_pk_cannot_retarget_another_user(self):
+        for key in ("id", "pk"):
+            with self.subTest(key=key):
+                self.patch({key: self.victim.id, "username": "hijacked", "first_name": "x"}, **self.auth())
+                self.victim.refresh_from_db()
+                self.assertEqual(self.victim.username, "patch-victim")
+                self.assertTrue(self.victim.check_password(TEST_PASSWORD))
+                self.user.refresh_from_db()
+                self.assertEqual(self.user.username, "patch-user")
+
+    def test_user_cannot_change_password_via_api(self):
+        response = self.patch({"password": "N3w-Passw0rd!"}, **self.auth())  # nosec  # NOSONAR
+        self.assertEqual(response.status_code, 403)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(TEST_PASSWORD))
+
+    def test_user_cannot_patch_other_user(self):
+        response = self.patch(
+            {"first_name": "x"}, url=reverse("api:user", kwargs={"user_id": self.victim.id}), **self.auth()
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_superuser_can_set_quota_and_password(self):
+        self.client.force_login(self.superuser)
+        url = reverse("api:user", kwargs={"user_id": self.victim.id})
+        response = self.patch({"storage_quota": "1 GB", "password": "N3w-Passw0rd!"}, url=url)  # nosec  # NOSONAR
+        self.assertEqual(response.status_code, 200)
+        self.victim.refresh_from_db()
+        self.assertGreater(self.victim.storage_quota, 0)
+        self.assertTrue(self.victim.check_password("N3w-Passw0rd!"))  # nosec  # NOSONAR
+        response = self.patch({"storage_quota": "not-a-size"}, url=url)
+        self.assertEqual(response.status_code, 400)

@@ -30,6 +30,7 @@ from django.contrib.auth.decorators import login_required
 from django.contrib.sessions.backends.base import VALID_KEY_CHARS
 from django.contrib.sessions.backends.cache import SessionStore
 from django.core.cache import cache
+from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.core.signing import TimestampSigner
 from django.db.models import Count, Max, Q, QuerySet, Sum
@@ -2656,6 +2657,31 @@ def user_view(request, user_id=None):
         return JsonResponse({"error": f"{error}"}, status=400)
 
 
+# Fields a user may change on their own account (same set as the account
+# settings page, settings.views.user_view).
+_USER_SELF_EDITABLE_FIELDS = frozenset(
+    {
+        "first_name",
+        "timezone",
+        "default_expire",
+        "default_color",
+        "nav_color_1",
+        "nav_color_2",
+        "remove_exif_geo",
+        "remove_exif",
+        "show_exif_preview",
+        "default_upload_name_format",
+        "user_avatar_choice",
+        "default_file_private",
+        "default_file_password",
+    }
+)
+# Additional fields only superusers may change (password handled separately).
+_USER_ADMIN_EDITABLE_FIELDS = frozenset(
+    {"storage_quota", "is_superuser", "is_staff", "is_active", "username", "email", "last_name"}
+)
+
+
 def _user_view_patch(request, target_user):
     """Apply a PATCH body to target_user; returns an error response or None."""
     data = get_json_body(request)
@@ -2663,25 +2689,28 @@ def _user_view_patch(request, target_user):
     if not data:
         return JsonResponse({"error": json_error_message}, status=400)
 
+    is_superuser = request.user.is_superuser
     if "password" in data:
+        if not is_superuser:
+            # mirrors settings.views.password_view: no token-based password changes
+            return JsonResponse({"error": "Change your password from the account settings page."}, status=403)
         target_user.set_password(data.pop("password"))
 
-    if not request.user.is_superuser:
-        sensitive_fields = ["authorization", "is_superuser", "is_staff", "password"]
-        for field in sensitive_fields:
-            data.pop(field, None)
-
-    if "storage_quota" in data:
+    if "storage_quota" in data and is_superuser:
         quota_bytes = human_read_to_byte(str(data["storage_quota"]))
         if not isinstance(quota_bytes, int):
             return JsonResponse({"error": "Invalid storage quota value."}, status=400)
         data["storage_quota"] = quota_bytes
 
+    allowed = _USER_SELF_EDITABLE_FIELDS | (_USER_ADMIN_EDITABLE_FIELDS if is_superuser else frozenset())
     for key, value in data.items():
-        if hasattr(target_user, key):
-            setattr(target_user, key, value)
-        else:
-            log.warning("Attempted to update non-existent field: %s", key)
+        if key not in allowed:
+            log.warning("user_view: ignoring non-editable field: %s", sanitize_log_value(key))
+            continue
+        try:
+            setattr(target_user, key, CustomUser._meta.get_field(key).clean(value, target_user))
+        except ValidationError as error:
+            return JsonResponse({"error": f"{key}: {' '.join(error.messages)}"}, status=400)
 
     target_user.save()
     log.debug("User updated successfully")
