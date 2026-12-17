@@ -717,3 +717,184 @@ exif_data = {
     "WhiteBalance": "0",
     "FocalLengthIn35mmFilm": "26",
 }
+
+
+class PasswordCheckAjaxTestCase(TestCase):
+    """/ajax/check_password/* keeps its 200/401 contract and is rate limited per IP."""
+
+    FILE_PW = "CheckFilePw"  # nosec  # NOSONAR
+    ALBUM_PW = "CheckAlbumPw"  # nosec  # NOSONAR
+    STREAM_PW = "CheckStreamPw"  # nosec  # NOSONAR
+
+    @classmethod
+    def setUpTestData(cls):
+        from home.models import Stream
+
+        cls.owner = CustomUser.objects.create_user(username="pwcheck", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.file = Files.objects.create(
+            user=cls.owner, name="check.txt", file="check.txt", mime="text/plain", password=cls.FILE_PW
+        )
+        cls.album = Albums.objects.create(user=cls.owner, name="check-album", password=cls.ALBUM_PW)
+        Stream.objects.create(name="check-stream", user=cls.owner, password=cls.STREAM_PW)
+
+    def setUp(self):
+        from django.core.cache import cache as _cache
+
+        _cache.clear()
+
+    def tearDown(self):
+        self.setUp()  # drop rate-limit counters so later tests start fresh
+
+    def urls(self):
+        return (
+            (reverse("home:check-password-file", args=[self.file.id]), self.FILE_PW),
+            (reverse("home:check-password-album", args=[self.album.id]), self.ALBUM_PW),
+            (reverse("home:check-password-stream", args=["check-stream"]), self.STREAM_PW),
+        )
+
+    def test_correct_wrong_and_missing_password(self):
+        for url, password in self.urls():
+            self.assertEqual(self.client.post(url, {"password": password}).status_code, 200, url)
+            self.assertEqual(self.client.post(url, {"password": password + "x"}).status_code, 401, url)
+            self.assertEqual(self.client.post(url).status_code, 401, url)
+
+    def test_rate_limited_per_ip(self):
+        for url, password in self.urls():
+            for _ in range(10):
+                self.assertEqual(self.client.post(url, {"password": "nope"}).status_code, 401)
+            self.assertEqual(self.client.post(url, {"password": password}).status_code, 429, url)
+            # a different client IP has its own budget
+            response = self.client.post(url, {"password": password}, REMOTE_ADDR="10.9.8.7")
+            self.assertEqual(response.status_code, 200, url)
+
+    def test_get_not_allowed(self):
+        url, _ = self.urls()[0]
+        self.assertEqual(self.client.get(url).status_code, 405)
+
+
+class FileViewLimitTestCase(TestCase):
+    """Views are counted only after access is granted, and Files.maxv is enforced for non-owners."""
+
+    FILE_PW = "ViewLimitPw"  # nosec  # NOSONAR
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.owner = CustomUser.objects.create_user(username="viewowner", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.other = CustomUser.objects.create_user(username="viewother", password=TEST_PASSWORD)  # nosec  # NOSONAR
+
+    def setUp(self):
+        self.file = Files.objects.create(user=self.owner, name="views.txt", file="views.txt", mime="text/plain")
+
+    def tearDown(self):
+        from django.core.cache import cache as _cache
+
+        # get_url() caches the signed URL by pk; SQLite reuses pks after rollback
+        _cache.clear()
+
+    def raw(self, client=None, **params):
+        return (client or self.client).get(reverse("home:url-raw-redirect", args=[self.file.name]), params)
+
+    def views(self):
+        self.file.refresh_from_db()
+        return self.file.view
+
+    def test_locked_preview_does_not_count_view(self):
+        Files.objects.filter(pk=self.file.pk).update(password=self.FILE_PW)
+        response = self.client.get(reverse("home:url-route", args=[self.file.name]))
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.views(), 0)
+        self.assertEqual(self.raw().status_code, 403)
+        self.assertEqual(self.views(), 0)
+        # the unlock must still count once the password is supplied
+        self.assertEqual(self.raw(password=self.FILE_PW).status_code, 302)
+        self.assertEqual(self.views(), 1)
+
+    def test_private_preview_does_not_count_view(self):
+        Files.objects.filter(pk=self.file.pk).update(private=True)
+        self.assertEqual(self.client.get(reverse("home:url-route", args=[self.file.name])).status_code, 404)
+        self.assertEqual(self.views(), 0)
+
+    def test_view_counted_once_per_session(self):
+        self.assertEqual(self.raw().status_code, 302)
+        self.assertEqual(self.raw().status_code, 302)
+        self.assertEqual(self.views(), 1)
+
+    def test_max_views_enforced_for_new_viewers(self):
+        Files.objects.filter(pk=self.file.pk).update(maxv=1)
+        self.assertEqual(self.raw().status_code, 302)
+        self.assertEqual(self.views(), 1)
+        # the session that used the last view keeps access
+        self.assertEqual(self.raw().status_code, 302)
+        other_client = self.client_class()
+        self.assertEqual(self.raw(other_client).status_code, 403)
+        self.assertEqual(other_client.get(reverse("home:url-route", args=[self.file.name])).status_code, 403)
+        other_client.force_login(self.other)
+        self.assertEqual(self.raw(other_client).status_code, 403)
+        self.assertEqual(self.views(), 1)
+
+    def test_owner_exempt_from_max_views(self):
+        Files.objects.filter(pk=self.file.pk).update(maxv=1, view=3)
+        self.client.force_login(self.owner)
+        self.assertEqual(self.raw().status_code, 302)
+
+    def test_unlimited_when_maxv_zero(self):
+        Files.objects.filter(pk=self.file.pk).update(maxv=0, view=100)
+        self.assertEqual(self.raw().status_code, 302)
+
+
+class AlbumNameRedirectTestCase(TestCase):
+    """/files/?album=<name> resolves safely when album names repeat across users."""
+
+    ALBUM_PW = "NamedAlbumPw"  # nosec  # NOSONAR
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.alice = CustomUser.objects.create_user(username="namealice", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.bob = CustomUser.objects.create_user(username="namebob", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.alice_trip = Albums.objects.create(user=cls.alice, name="trip", private=True)
+        cls.bob_trip = Albums.objects.create(user=cls.bob, name="trip")
+        cls.alice_secret = Albums.objects.create(user=cls.alice, name="secret", private=True)
+        cls.alice_locked = Albums.objects.create(user=cls.alice, name="locked-album", password=cls.ALBUM_PW)
+        cls.alice_dup = Albums.objects.create(user=cls.alice, name="dup")
+        cls.bob_dup = Albums.objects.create(user=cls.bob, name="dup")
+
+    def by_name(self, name, **params):
+        return self.client.get(reverse("home:files"), {"album": name, **params})
+
+    def assert_redirects_to(self, response, album):
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response["Location"].startswith(f"{reverse('home:files')}?album={album.id}"))
+
+    def test_own_album_preferred(self):
+        self.client.force_login(self.alice)
+        self.assert_redirects_to(self.by_name("trip"), self.alice_trip)
+        self.assert_redirects_to(self.by_name("dup"), self.alice_dup)
+        self.client.force_login(self.bob)
+        self.assert_redirects_to(self.by_name("trip"), self.bob_trip)
+
+    def test_other_users_private_album_not_resolved(self):
+        response = self.by_name("trip")
+        self.assert_redirects_to(response, self.bob_trip)
+        for client_user in (None, self.bob):
+            if client_user:
+                self.client.force_login(client_user)
+            response = self.by_name("secret", password="")
+            self.assertEqual(response.status_code, 404)
+            self.assertNotIn(f"album={self.alice_secret.id}", response.get("Location", ""))
+
+    def test_ambiguous_name_is_404_not_500(self):
+        self.assertEqual(self.by_name("dup").status_code, 404)
+        self.assertEqual(self.by_name("dup", password="").status_code, 404)
+
+    def test_password_album_needs_password(self):
+        self.assertEqual(self.by_name("locked-album").status_code, 404)
+        self.assertEqual(self.by_name("locked-album", password="wrong").status_code, 404)  # nosec
+        response = self.by_name("locked-album", password=self.ALBUM_PW)
+        self.assert_redirects_to(response, self.alice_locked)
+        # the follow-up gallery request passes the lock without prompting again
+        self.assertEqual(self.client.get(response["Location"]).status_code, 200)
+
+    def test_unknown_name_404(self):
+        self.assertEqual(self.by_name("does-not-exist").status_code, 404)

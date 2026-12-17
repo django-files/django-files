@@ -1687,3 +1687,164 @@ class AlbumDetailAccessTestCase(TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assert_no_password(response)
+
+
+class _AccessFixtureMixin:
+    """Owner/other users, albums with each visibility, and files in all of them."""
+
+    FILE_PW = "FilePass-SENTINEL2"  # nosec  # NOSONAR
+    ALBUM_PW = "AlbumPass-SENTINEL2"  # nosec  # NOSONAR
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.owner = CustomUser.objects.create_user(username="carol", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.other = CustomUser.objects.create_user(username="dave", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.private_album = Albums.objects.create(user=cls.owner, name="hidden", private=True)
+        cls.password_album = Albums.objects.create(user=cls.owner, name="locked", password=cls.ALBUM_PW)
+        cls.public_album = Albums.objects.create(user=cls.owner, name="shared")
+
+        def make(name, **kwargs):
+            return Files.objects.create(user=cls.owner, name=name, file=name, mime="text/plain", **kwargs)
+
+        cls.public_file = make("r-public.txt")
+        cls.private_file = make("r-private.txt", private=True)
+        cls.pw_file = make("r-pw.txt", password=cls.FILE_PW)
+        for album in (cls.private_album, cls.password_album, cls.public_album):
+            album.files_set.add(cls.public_file, cls.private_file, cls.pw_file)
+
+    def setUp(self):
+        from django.core.cache import cache as _cache
+
+        _cache.clear()
+
+
+class RandomAlbumAccessTestCase(_AccessFixtureMixin, TestCase):
+    """/api/random/album/ uses the same gate as the album file listing."""
+
+    def random(self, album, **params):
+        return self.client.get(reverse("api:random-album", kwargs={"user_album": str(album.id)}), params)
+
+    def picked(self, response):
+        self.assertEqual(response.status_code, 302)
+        return response["Location"].rsplit("/", 1)[-1]
+
+    def test_anonymous_private_album_404(self):
+        self.assertEqual(self.random(self.private_album).status_code, 404)
+
+    def test_non_owner_private_album_404(self):
+        self.client.force_login(self.other)
+        self.assertEqual(self.random(self.private_album).status_code, 404)
+
+    def test_password_album_requires_password(self):
+        self.assertEqual(self.random(self.password_album).status_code, 403)
+        self.assertEqual(self.random(self.password_album, password=WRONG_PASSWORD).status_code, 403)
+        for _ in range(10):
+            self.assertEqual(self.picked(self.random(self.password_album, password=self.ALBUM_PW)), "r-public.txt")
+
+    def test_public_album_only_offers_open_files_to_non_owners(self):
+        for _ in range(10):
+            self.assertEqual(self.picked(self.random(self.public_album)), "r-public.txt")
+        self.client.force_login(self.other)
+        for _ in range(10):
+            self.assertEqual(self.picked(self.random(self.public_album)), "r-public.txt")
+
+    def test_owner_gets_any_file(self):
+        self.client.force_login(self.owner)
+        names = {self.picked(self.random(album)) for album in (self.private_album,) for _ in range(40)}
+        self.assertEqual(names, {"r-public.txt", "r-private.txt", "r-pw.txt"})
+
+    def test_user_album_by_name_route(self):
+        url = reverse("api:random-user-album", kwargs={"user_album": "carol", "idname": "shared"})
+        self.assertEqual(self.picked(self.client.get(url)), "r-public.txt")
+        url = reverse("api:random-user-album", kwargs={"user_album": "carol", "idname": "hidden"})
+        self.assertEqual(self.client.get(url).status_code, 404)
+
+    def test_exhausted_album_max_views(self):
+        Albums.objects.filter(pk=self.public_album.pk).update(maxv=2, view=2)
+        self.assertEqual(self.random(self.public_album).status_code, 403)
+        self.client.force_login(self.owner)
+        self.assertEqual(self.random(self.public_album).status_code, 302)
+
+
+class AlbumMaxViewsApiTestCase(_AccessFixtureMixin, TestCase):
+    """Albums.maxv applies to the file-list API, not only the gallery page."""
+
+    def list_album(self, album):
+        return self.client.get(reverse("api:files-amount", kwargs={"page": 1, "count": 100}), {"album": album.id})
+
+    def test_exhausted_album_blocks_new_viewers(self):
+        Albums.objects.filter(pk=self.public_album.pk).update(maxv=1, view=1)
+        self.assertEqual(self.list_album(self.public_album).status_code, 403)
+        self.client.force_login(self.other)
+        self.assertEqual(self.list_album(self.public_album).status_code, 403)
+
+    def test_owner_exempt(self):
+        Albums.objects.filter(pk=self.public_album.pk).update(maxv=1, view=5)
+        self.client.force_login(self.owner)
+        self.assertEqual(self.list_album(self.public_album).status_code, 200)
+
+    def test_gallery_session_keeps_access_after_last_view(self):
+        Albums.objects.filter(pk=self.public_album.pk).update(maxv=1, view=0)
+        page = self.client.get(reverse("home:files"), {"album": self.public_album.id})
+        self.assertEqual(page.status_code, 200)
+        self.public_album.refresh_from_db()
+        self.assertEqual(self.public_album.view, 1)
+        # the gallery's own file-list fetch must still work for this session
+        self.assertEqual(self.list_album(self.public_album).status_code, 200)
+
+    def test_under_limit_allowed(self):
+        Albums.objects.filter(pk=self.public_album.pk).update(maxv=3, view=1)
+        self.assertEqual(self.list_album(self.public_album).status_code, 200)
+
+
+class StreamCommandsVisibilityTestCase(TestCase):
+    """/api/stream/commands/ applies the live page's visibility gate."""
+
+    STREAM_PW = "StreamPass-SENTINEL"  # nosec  # NOSONAR
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.owner = CustomUser.objects.create_user(username="erin", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.other = CustomUser.objects.create_user(username="frank", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        Stream.objects.create(name="pub", title="Pub Title", description="Pub Desc", user=cls.owner)
+        Stream.objects.create(name="priv", title="Priv Title", description="Priv Desc", user=cls.owner, public=False)
+        Stream.objects.create(
+            name="pw", title="Pw Title", description="Pw Desc", user=cls.owner, password=cls.STREAM_PW
+        )
+
+    def commands(self, name, **params):
+        return self.client.get(reverse("api:stream-commands", kwargs={"name": name}), params)
+
+    def test_public_stream_anonymous(self):
+        r = self.commands("pub")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["title"], "Pub Title")
+        self.assertEqual(r.json()["description"], "Pub Desc")
+
+    def test_private_stream_hidden_from_anonymous(self):
+        r = self.commands("priv")
+        self.assertEqual(r.status_code, 404)
+        self.assertNotIn("Priv Title", r.content.decode())
+
+    def test_private_stream_visible_to_logged_in_user(self):
+        self.client.force_login(self.other)
+        r = self.commands("priv")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["title"], "Priv Title")
+
+    def test_password_stream_metadata_needs_password(self):
+        r = self.commands("pw")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["title"], "")
+        self.assertEqual(r.json()["description"], "")
+        self.assertIn("commands", r.json())
+        self.assertEqual(self.commands("pw", password=WRONG_PASSWORD).json()["title"], "")
+        r = self.commands("pw", password=self.STREAM_PW)
+        self.assertEqual(r.json()["title"], "Pw Title")
+        self.assertEqual(r.json()["description"], "Pw Desc")
+
+    def test_password_stream_owner_sees_metadata(self):
+        self.client.force_login(self.owner)
+        self.assertEqual(self.commands("pw").json()["title"], "Pw Title")
