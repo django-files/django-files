@@ -12,7 +12,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.test import TestCase, override_settings
 from django.urls import reverse
-from djangofiles.test_utils import TEST_PASSWORD
+from djangofiles.test_utils import TEST_PASSWORD, WRONG_PASSWORD
 from home.models import Albums, Files, ShortURLs
 from home.tasks import (
     app_init,
@@ -761,7 +761,7 @@ class PasswordCheckAjaxTestCase(TestCase):
     def test_rate_limited_per_ip(self):
         for url, password in self.urls():
             for _ in range(10):
-                self.assertEqual(self.client.post(url, {"password": "nope"}).status_code, 401)
+                self.assertEqual(self.client.post(url, {"password": WRONG_PASSWORD}).status_code, 401)
             self.assertEqual(self.client.post(url, {"password": password}).status_code, 429, url)
             # a different client IP has its own budget
             response = self.client.post(url, {"password": password}, REMOTE_ADDR="10.9.8.7")
