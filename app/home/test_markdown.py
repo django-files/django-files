@@ -1,7 +1,7 @@
 from html.parser import HTMLParser
 
 from django.test import SimpleTestCase
-from home.util.markdown import render_markdown, sanitize_html
+from home.util.markdown import _safe_url, render_markdown, sanitize_html
 
 _VOID = {"br", "hr", "img"}
 
@@ -297,3 +297,60 @@ class MarkdownIdScopeTest(SimpleTestCase):
         ):
             self.assertIn(expected, found.fragments)
             self.assertIn(expected, found.ids)
+
+
+class MarkdownUrlTest(SimpleTestCase):
+    """Browsers read a backslash as a slash in http(s) URLs, so it cannot dodge the // rule."""
+
+    REJECTED = [
+        "//evil.example",
+        "/\\evil.example",
+        "\\\\evil.example",
+        "\\/evil.example",
+        "/\\/evil.example",
+        "\\\\\\evil.example",
+        "/\t\\evil.example",
+        " \\\\evil.example",
+        "javascript:alert(1)",
+        "java\tscript:alert(1)",
+        "javascript:\\alert(1)",
+        "data:text/html,x",
+    ]
+    ACCEPTED = [
+        "docs/a:b.md",
+        "?q=a:b",
+        "?q=\\\\x",
+        "#frag",
+        "/path/ok",
+        "/path\\ok",
+        "docs\\a.md",
+        "a\\b",
+        "https://example.com/a\\b",
+        "http://example.com",
+        "mailto:a@example.com",
+    ]
+
+    def test_protocol_relative_forms_are_rejected(self):
+        for value in self.REJECTED:
+            with self.subTest(value=value):
+                self.assertFalse(_safe_url(value))
+
+    def test_ordinary_links_are_accepted(self):
+        for value in self.ACCEPTED:
+            with self.subTest(value=value):
+                self.assertTrue(_safe_url(value))
+
+    def test_backslash_urls_are_dropped_from_href_and_src(self):
+        for value in ("/\\evil.example", "\\\\evil.example", "\\/evil.example"):
+            with self.subTest(value=value):
+                self.assertEqual(sanitize_html(f'<a href="{value}">x</a>'), "<a>x</a>")
+                self.assertEqual(sanitize_html(f'<img src="{value}">'), "<img />")
+
+    def test_accepted_value_is_emitted_as_written(self):
+        self.assertEqual(sanitize_html('<a href="docs\\a.md">x</a>'), '<a href="docs\\a.md">x</a>')
+        self.assertEqual(sanitize_html('<a href="?q=\\\\x">x</a>'), '<a href="?q=\\\\x">x</a>')
+
+    def test_markdown_link_with_backslash_authority_is_dropped(self):
+        rendered = render_markdown("[x](/\\evil.example)")
+        self.assertNotIn("evil.example", rendered)
+        self.assertIn(">x<", rendered)

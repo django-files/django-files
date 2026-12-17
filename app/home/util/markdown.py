@@ -97,7 +97,11 @@ def sanitize_html(raw: str) -> str:
 
 def _safe_url(value: str) -> bool:
     # Browsers ignore ASCII whitespace inside a scheme, so strip it before the check.
-    compact = "".join(value.split())
+    # They also read a backslash as a slash in http(s) URLs, which makes "/\evil.example"
+    # as protocol-relative as "//evil.example". Normalize for the checks only: the
+    # emitted value stays as written, and a backslash in a query or fragment keeps
+    # its meaning.
+    compact = "".join(value.split()).replace("\\", "/")
     if not compact or any(ord(char) < 32 or ord(char) == 127 for char in compact):
         return False
     if compact.startswith("//") or _UNSAFE_SCHEME.match(compact):
