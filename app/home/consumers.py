@@ -15,6 +15,8 @@ from django_redis import get_redis_connection
 from home.models import Albums, Files, FileTag, Stream, Tag
 from home.tasks import (
     album_tag_websocket,
+    clear_files_cache,
+    debounce,
     dispatch_webhook_event,
     file_album_websocket,
     file_tag_websocket,
@@ -356,6 +358,9 @@ class HomeConsumer(AsyncWebsocketConsumer):
         for f in files:
             f.private = private
         Files.objects.bulk_update(files, ["private"])
+        # bulk_update fires no post_save, so the cached file listings would
+        # keep showing newly private files
+        debounce(clear_files_cache, "debounce.clear_files_cache")
         return {
             "objects": [model_to_dict(f, exclude=["file", "thumb", "albums"]) for f in files],
             "event": "toggle-private-file",

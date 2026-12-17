@@ -1293,8 +1293,12 @@ class AlbumFilesAccessTestCase(TestCase):
     def test_non_owner_public_album_same_as_anonymous(self):
         self.client.force_login(self.other)
         response = self.list_album(self.public_album)
+        self.assertEqual(response.status_code, 200)
         self.assertEqual(self.names(response), {"public.txt", "pw.txt"})
         self.assert_no_secrets(response)
+        pw = next(f for f in response.json()["files"] if f["name"] == "pw.txt")
+        self.assertTrue(pw["locked"])
+        self.assertTrue(pw["has_password"])
 
     def test_privacy_param_cannot_bypass_gate(self):
         response = self.list_album(self.public_album, privacy="private")
@@ -1518,3 +1522,88 @@ class UserPatchFieldsTestCase(TestCase):
         self.assertTrue(self.victim.check_password("N3w-Passw0rd!"))  # nosec  # NOSONAR
         response = self.patch({"storage_quota": "not-a-size"}, url=url)
         self.assertEqual(response.status_code, 400)
+
+
+class AlbumListingFollowupsTestCase(TestCase):
+    """Upload album gate, album membership edits, cache invalidation and websocket payloads."""
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.owner = CustomUser.objects.create_user(username="fu-owner", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.other = CustomUser.objects.create_user(username="fu-other", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.drop_box = Albums.objects.create(user=cls.owner, name="fu-drop", public_uploads=True)
+        cls.private_album = Albums.objects.create(user=cls.owner, name="fu-private", private=True)
+
+    def setUp(self):
+        site_settings = SiteSettings.objects.settings()
+        site_settings.pub_load = False
+        site_settings.per_album_public_uploads = True
+        site_settings.save()
+
+    def upload(self, data=None, **headers):
+        payload = {"file": SimpleUploadedFile("fu.txt", b"hello", content_type="text/plain"), **(data or {})}
+        return self.client.post(reverse("api:upload"), payload, headers=headers)
+
+    def test_empty_post_album_cannot_borrow_header_album_gate(self):
+        before = Files.objects.count()
+        response = self.upload({"albums": ""}, albums=str(self.drop_box.id))
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(Files.objects.count(), before)
+
+    def test_mixed_case_post_album_cannot_borrow_header_album_gate(self):
+        response = self.upload({"Albums": str(self.private_album.id)}, albums=str(self.drop_box.id))
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(self.private_album.files_set.exists())
+
+    def test_public_upload_into_drop_box_still_works(self):
+        response = self.upload({"albums": str(self.drop_box.id)})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(self.drop_box.files_set.exists())
+
+    def test_set_albums_keeps_memberships_editor_cannot_manage(self):
+        own_album = Albums.objects.create(user=self.other, name="fu-own")
+        file = Files.objects.create(user=self.other, name="fu-b.txt", file="fu-b.txt", mime="text/plain")
+        file.albums.add(self.drop_box)
+        self.client.force_login(self.other)
+        response = self.client.post(
+            reverse("api:files-edit"),
+            data=json.dumps({"ids": [file.id], "albums": [own_album.id, self.drop_box.id]}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(file.albums.all()), {own_album, self.drop_box})
+
+    def test_album_save_schedules_files_cache_clear(self):
+        from unittest import mock
+
+        from home.tasks import clear_files_cache
+
+        with mock.patch("home.signals.debounce") as debounce:
+            self.private_album.password = "changed"  # nosec  # NOSONAR
+            self.private_album.save()
+        self.assertIn(clear_files_cache, [c.args[0] for c in debounce.call_args_list])
+
+    def test_websocket_private_files_schedules_files_cache_clear(self):
+        from unittest import mock
+
+        from home.tasks import clear_files_cache
+
+        file = Files.objects.create(user=self.owner, name="fu-c.txt", file="fu-c.txt", mime="text/plain")
+        consumer = HomeConsumer()
+        consumer.scope = {"user": self.owner}
+        with mock.patch("home.consumers.debounce") as debounce:
+            consumer.private_files(user_id=self.owner.id, pks=[file.id], private=True)
+        debounce.assert_called_with(clear_files_cache, "debounce.clear_files_cache")
+
+    def test_file_update_websocket_payload_has_password_flag(self):
+        from unittest import mock
+
+        file = Files.objects.create(user=self.owner, name="fu-d.txt", file="fu-d.txt", mime="text/plain")
+        with mock.patch("home.signals.update_file_websocket") as task:
+            file.password = "x"  # nosec  # NOSONAR
+            file.save(update_fields=["password"])
+            self.assertTrue(task.apply_async.call_args.kwargs["args"][0]["has_password"])
+            file.password = ""  # nosec  # NOSONAR
+            file.save(update_fields=["password"])
+            self.assertFalse(task.apply_async.call_args.kwargs["args"][0]["has_password"])

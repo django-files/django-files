@@ -374,9 +374,7 @@ def upload_view(request):
     log.debug(redact_log(post))
     log.debug(request.FILES)
     site_settings = SiteSettings.objects.settings()
-    # POST fields override headers in parse_headers, so gate on the same value
-    # the upload will actually be attached to
-    target_album = post.get("albums") or request.headers.get("albums")
+    target_album = upload_target_album(request.headers, post)
     if not request.user.is_authenticated:
         if not (site_settings.pub_load or album_allows_public_upload(target_album)):
             return JsonResponse({"error": "Public uploads are disabled."}, status=403)
@@ -1232,7 +1230,10 @@ def set_albums(queryset: QuerySet, album_ids: List[int], user) -> int:
     count = 0
     if albums:
         for obj in queryset:
-            obj.albums.set(albums)
+            # memberships in albums the editor can't manage (e.g. a file the
+            # editor uploaded into someone else's public-uploads album) stay put
+            kept = [] if user.is_superuser else list(obj.albums.exclude(user=user))
+            obj.albums.set([*albums, *kept])
             count += 1
     log.debug("count: %s", count)
     return count
@@ -2348,6 +2349,15 @@ def get_json_body(request):
     except Exception as error:
         log.debug(error)
         return {}
+
+
+def upload_target_album(headers, fields: dict) -> Optional[str]:
+    """
+    The album ref an upload will actually be attached to. parse_headers lets
+    POST fields / tus metadata (any key case, even empty) override headers, so
+    public-upload gates must check this value, never the header on its own.
+    """
+    return parse_headers(headers, **fields).get("albums") or None
 
 
 def parse_headers(headers: dict, **kwargs) -> dict:
