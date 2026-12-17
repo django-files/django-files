@@ -630,7 +630,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("set_file_description user_id: %s pk: %s", user_id, pk)
         if description is None:
             return self._error("No description provided.", **kwargs)
-        file, err = self._check_file_permission(pk, user_id, **kwargs)
+        file, err = self._check_file_permission(pk, **kwargs)
         if err:
             return err
         file.info = description.strip()[:255]
@@ -680,7 +680,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(stream, user_id, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
+        err = self._check_stream_owner_permission(stream, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
         if err:
             return err
         stream.title = title
@@ -699,7 +699,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(stream, user_id, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
+        err = self._check_stream_owner_permission(stream, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
         if err:
             return err
         stream.description = description
@@ -716,7 +716,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(stream, user_id, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
+        err = self._check_stream_owner_permission(stream, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
         if err:
             return err
         password_changed = stream.password != (password or "")
@@ -744,7 +744,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(stream, user_id, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
+        err = self._check_stream_owner_permission(stream, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
         if err:
             return err
         stream.record = bool(record)
@@ -773,7 +773,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(stream, user_id, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
+        err = self._check_stream_owner_permission(stream, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
         if err:
             return err
         stream.recording_retention_days = retention_days
@@ -1022,7 +1022,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(stream, user_id, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
+        err = self._check_stream_owner_permission(stream, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
         if err:
             return err
         setattr(stream, field, bool(enabled))
@@ -1180,9 +1180,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(
-            stream, user_id, "Only the stream owner can ban users.", **kwargs
-        )
+        err = self._check_stream_owner_permission(stream, "Only the stream owner can ban users.", **kwargs)
         if err:
             return err
 
@@ -1217,9 +1215,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(
-            stream, user_id, "Only the stream owner can clean up messages.", **kwargs
-        )
+        err = self._check_stream_owner_permission(stream, "Only the stream owner can clean up messages.", **kwargs)
         if err:
             return err
 
@@ -1253,7 +1249,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         """Fetch a Stream by name, or return None."""
         return await Stream.objects.filter(name=name).afirst()
 
-    async def _check_stream_owner_permission(self, stream, user_id: int, error_msg: str, **kwargs):
+    def _check_stream_owner_permission(self, stream, error_msg: str, **kwargs):
         """Return an error dict if the caller is not a superuser or the stream owner, else None."""
         if not self._may_modify(stream.user_id):
             return self._error(error_msg, **kwargs)
@@ -1521,7 +1517,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
     # File / album management
     # -------------------------------------------------------------------------
 
-    def _check_file_permission(self, pk: int, user_id: int, **kwargs):
+    def _check_file_permission(self, pk: int, **kwargs):
         """Return (file_instance, error_dict). Exactly one will be non-None."""
         file = Files.objects.filter(pk=pk).first()
         if file is None:
@@ -1541,7 +1537,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         """
         log.debug("set_file_albums user_id: %s pk: %s", user_id, pk)
         log.debug("albums: %s", albums)
-        file, err = self._check_file_permission(pk, user_id, **kwargs)
+        file, err = self._check_file_permission(pk, **kwargs)
         if err:
             return err
         file_albums = dict(Albums.objects.filter(files__id=pk).values_list("id", "name"))
@@ -1589,7 +1585,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("remove_file_album user_id: %s pk: %s", user_id, pk)
         if not album:
             return self._error("No album specified.", **kwargs)
-        file, err = self._check_file_permission(pk, user_id, **kwargs)
+        file, err = self._check_file_permission(pk, **kwargs)
         if err:
             return err
         album = Albums.objects.filter(id=album).first()
@@ -1625,7 +1621,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("create: %s", create_if_absent)
         if not album and not album_name:
             return self._error("No album specified.", **kwargs)
-        file, err = self._check_file_permission(pk, user_id, **kwargs)
+        file, err = self._check_file_permission(pk, **kwargs)
         if err:
             return err
         own_albums = self._own_albums()
@@ -1694,7 +1690,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
     # dispatch album.updated (tagging never saves the row, so the post_save
     # signal that normally fires it does not).
 
-    def _check_entity_permission(self, model, pk, user_id: int, label: str, **kwargs):
+    def _check_entity_permission(self, model, pk, label: str, **kwargs):
         """Return (instance, error_dict). Exactly one will be non-None."""
         entity = model.objects.filter(pk=pk).first()
         if entity is None:
@@ -1731,7 +1727,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("add_file_tag: user_id=%s pk=%s tag=%s", user_id, pk, tag)
         if not tag or not tag.strip():
             return self._error(_ERR_NO_TAG_SPECIFIED, **kwargs)
-        file, err = self._check_file_permission(pk, user_id, **kwargs)
+        file, err = self._check_file_permission(pk, **kwargs)
         if err:
             return err
         name, created = add_entity_tag(file, tag, xmp=False)
@@ -1743,7 +1739,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("remove_file_tag: user_id=%s pk=%s tag=%s", user_id, pk, tag)
         if not tag:
             return self._error(_ERR_NO_TAG_SPECIFIED, **kwargs)
-        file, err = self._check_file_permission(pk, user_id, **kwargs)
+        file, err = self._check_file_permission(pk, **kwargs)
         if err:
             return err
         if not remove_entity_tag(file, tag, xmp=False):
@@ -1755,7 +1751,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("add_%s_tag: user_id=%s pk=%s tag=%s", label.lower(), user_id, pk, tag)
         if not tag or not tag.strip():
             return self._error(_ERR_NO_TAG_SPECIFIED, **kwargs)
-        entity, err = self._check_entity_permission(model, pk, user_id, label, **kwargs)
+        entity, err = self._check_entity_permission(model, pk, label, **kwargs)
         if err:
             return err
         name, created = add_entity_tag(entity, tag)
@@ -1767,7 +1763,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("remove_%s_tag: user_id=%s pk=%s tag=%s", label.lower(), user_id, pk, tag)
         if not tag:
             return self._error(_ERR_NO_TAG_SPECIFIED, **kwargs)
-        entity, err = self._check_entity_permission(model, pk, user_id, label, **kwargs)
+        entity, err = self._check_entity_permission(model, pk, label, **kwargs)
         if err:
             return err
         if not remove_entity_tag(entity, tag):
