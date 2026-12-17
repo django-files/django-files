@@ -36,8 +36,40 @@ chmod 600 /data/media/db/tus-hook.secret
 # the tus hook: the public server 404s /api/hooks/stream-record/, and the app rejects
 # a call that does not carry this secret. Alphanumeric so it is safe in the
 # notify URL path and in the sed substitution below.
+#
+# Validate before writing: an invalid RECORD_HOOK_SECRET must not be persisted,
+# or every later start (even without the variable) would fail on the bad file.
+# This script is sourced under `set -x` by nginx/docker-entrypoint.sh, which
+# would print the secret into the container log, so tracing is paused for the
+# block below and restored afterwards only if it was on.
+record_xtrace=""
+case $- in
+    *x*)
+        record_xtrace=1
+        ;;
+    *)
+        ;;
+esac
+set +x
+
+# Succeeds for a non-empty value made of ASCII letters and digits only.
+record_secret_ok() {
+    case "$1" in
+        *[!A-Za-z0-9]*|'')
+            return 1
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
 record_secret_file="/data/media/db/record-hook.secret"
 if [ -n "${RECORD_HOOK_SECRET}" ]; then
+    if ! record_secret_ok "${RECORD_HOOK_SECRET}"; then
+        echo "RECORD_HOOK_SECRET must be alphanumeric only (A-Z, a-z, 0-9); ${record_secret_file} was not changed"
+        exit 1
+    fi
     printf '%s' "${RECORD_HOOK_SECRET}" > "${record_secret_file}"
 elif [ ! -s "${record_secret_file}" ]; then
     echo "Created record hook secret: ${record_secret_file}"
@@ -46,15 +78,17 @@ fi
 chown 1000:1000 "${record_secret_file}"
 chmod 600 "${record_secret_file}"
 record_secret=$(cat "${record_secret_file}")
-case "${record_secret}" in
-    *[!A-Za-z0-9]*|'')
-        echo "RECORD_HOOK_SECRET must be non-empty and alphanumeric"
-        exit 1
-        ;;
-    *)
-        ;;
-esac
+if ! record_secret_ok "${record_secret}"; then
+    echo "Invalid record hook secret in ${record_secret_file}: it must be non-empty and alphanumeric only (A-Z, a-z, 0-9)."
+    echo "Delete ${record_secret_file} to have a new one generated, or replace its content."
+    exit 1
+fi
 sed "s/{{record_hook_secret}}/${record_secret}/g" -i /opt/nginx/record.conf
+unset record_secret
+
+if [ -n "${record_xtrace}" ]; then
+    set -x
+fi
 
 if [ -n "${SECRET}" ] || [ -n "${SECRET_KEY}" ];then
     echo "Writing Secret Key Variable to File: /data/media/db/secret.key"
