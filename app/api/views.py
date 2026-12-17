@@ -508,12 +508,18 @@ def _handle_update_album(request, album_id):
     if "expire" in data:
         album.expr = data_or_header(request, data, "expire")
     album.save()
-    return JsonResponse(extract_albums([album])[0])
+    return JsonResponse(extract_albums([album], user_id=request.user.id)[0])
 
 
 def _handle_get_album(request, album_id):
     album = get_object_or_404(Albums, id=album_id if album_id else request.GET.get("id"))
-    return JsonResponse(extract_albums([album])[0])
+    if not (request.user.is_superuser or album.user_id == request.user.id):
+        # same gate as the album gallery / file listing (home.views.handle_lock)
+        if album.private and not album.password:
+            return JsonResponse({"error": ERROR_NOT_FOUND}, status=404)
+        if album.password and not constant_time_compare(request.GET.get("password", ""), album.password):
+            return JsonResponse({"error": "Album password required."}, status=403)
+    return JsonResponse(extract_albums([album], user_id=request.user.id)[0])
 
 
 @csrf_exempt

@@ -869,12 +869,23 @@ paths:
   /album/{album_id}:
     get:
       summary: Get Album Details
+      description: |
+        Owners and superusers can read any of their albums. Other users can
+        read public albums; password-protected albums require `?password=`.
+        The album password is only included for the owner (others get
+        `has_password`).
       tags:
         - Albums
       security:
         - Authorization: []
       parameters:
         - $ref: "#/components/parameters/AlbumId"
+        - name: password
+          in: query
+          required: false
+          description: Album password, for password-protected albums you don't own.
+          schema:
+            type: string
       responses:
         "200":
           description: Album details
@@ -882,8 +893,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Album"
+        "403":
+          description: Album password required
         "404":
-          description: Album not found
+          description: Album not found (or private and not yours)
     patch:
       summary: Update an Album
       description: |

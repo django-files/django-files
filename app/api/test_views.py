@@ -1607,3 +1607,83 @@ class AlbumListingFollowupsTestCase(TestCase):
             file.password = ""  # nosec  # NOSONAR
             file.save(update_fields=["password"])
             self.assertFalse(task.apply_async.call_args.kwargs["args"][0]["has_password"])
+
+
+class AlbumDetailAccessTestCase(TestCase):
+    """GET /api/album/<id> applies the album gate and never leaks the password to non-owners."""
+
+    ALBUM_PW = "AlbumDetail-SENTINEL"  # nosec  # NOSONAR
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.owner = CustomUser.objects.create_user(username="album-owner", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.other = CustomUser.objects.create_user(username="album-other", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.superuser = CustomUser.objects.create_superuser(
+            username="album-admin", email="album-admin@test.com", password=TEST_PASSWORD  # nosec  # NOSONAR
+        )
+        cls.private_album = Albums.objects.create(user=cls.owner, name="private", private=True)
+        cls.private_pw_album = Albums.objects.create(
+            user=cls.owner, name="private-pw", private=True, password=cls.ALBUM_PW
+        )
+        cls.pw_album = Albums.objects.create(user=cls.owner, name="locked", password=cls.ALBUM_PW)
+        cls.public_album = Albums.objects.create(user=cls.owner, name="public")
+
+    def get(self, album, **params):
+        return self.client.get(reverse("api:album-id", kwargs={"album_id": album.id}), params)
+
+    def assert_no_password(self, response):
+        self.assertNotIn(self.ALBUM_PW, response.content.decode())
+
+    def test_non_owner_private_album_404(self):
+        self.client.force_login(self.other)
+        self.assertEqual(self.get(self.private_album).status_code, 404)
+        # ?id= form too
+        response = self.client.get(reverse("api:album"), {"id": self.private_album.id})
+        self.assertEqual(response.status_code, 404)
+
+    def test_non_owner_password_album_requires_password(self):
+        self.client.force_login(self.other)
+        for album in (self.pw_album, self.private_pw_album):
+            with self.subTest(album=album.name):
+                response = self.get(album)
+                self.assertEqual(response.status_code, 403)
+                self.assert_no_password(response)
+                self.assertEqual(self.get(album, password="wrong").status_code, 403)  # nosec
+                response = self.get(album, password=self.ALBUM_PW)
+                self.assertEqual(response.status_code, 200)
+                self.assert_no_password(response)
+                self.assertTrue(response.json()["has_password"])
+
+    def test_non_owner_public_album_ok(self):
+        self.client.force_login(self.other)
+        response = self.get(self.public_album)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["name"], "public")
+
+    def test_owner_sees_password(self):
+        self.client.force_login(self.owner)
+        response = self.get(self.pw_album)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["password"], self.ALBUM_PW)
+
+    def test_superuser_reads_any_album_without_password_value(self):
+        self.client.force_login(self.superuser)
+        for album in (self.private_album, self.pw_album):
+            with self.subTest(album=album.name):
+                response = self.get(album)
+                self.assertEqual(response.status_code, 200)
+                self.assert_no_password(response)
+
+    def test_anonymous_rejected(self):
+        self.assertIn(self.get(self.public_album).status_code, (401, 403))
+
+    def test_superuser_patch_response_hides_password(self):
+        self.client.force_login(self.superuser)
+        response = self.client.patch(
+            reverse("api:album-id", kwargs={"album_id": self.pw_album.id}),
+            data=json.dumps({"description": "x"}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assert_no_password(response)
