@@ -322,8 +322,9 @@ def files_view(request):
             return lock
         session_view = request.session.get(f"view_album_{album.id}", True)
         log.debug(f"User {request.user} has not viewed album {album.name}: {session_view}")
-        if session_view:
-            if album.maxv and album.maxv <= album.view and album.user != request.user:
+        # owners/superusers are exempt from max views and don't use them up
+        if session_view and not is_owner_or_superuser(request, album):
+            if album.maxv and album.maxv <= album.view:
                 return render(request, "error/403.html", status=403)
             request.session[f"view_album_{album.id}"] = False
             Albums.objects.filter(pk=album.id).update(view=F("view") + 1)
@@ -752,7 +753,7 @@ def raw_redirect_view(request, filename):
     session_view = request.session.get(f"view_{file.name}", True)
     if file_views_exhausted(request, file, session_view):
         return render(request, _403_TEMPLATE, status=403)
-    url = file.get_url(session_view, request.GET.get("download", False))
+    url = file.get_url(counts_as_view(request, file, session_view), request.GET.get("download", False))
     if session_view:
         request.session[f"view_{file.name}"] = False
     response["Location"] = url
@@ -814,7 +815,7 @@ def url_route_view(request, filename):
     if file_views_exhausted(request, file, session_view):
         return render(request, _403_TEMPLATE, status=403)
     # only count the view (and sign the content URL) once access is granted
-    ctx["static_url"] = file.get_url(view=session_view)
+    ctx["static_url"] = file.get_url(view=counts_as_view(request, file, session_view))
     if session_view:
         request.session[f"view_{file.name}"] = False
     if file.password:
@@ -885,6 +886,15 @@ def handle_lock(request, ctx):
             return render(request, "embed/password.html", context=ctx, status=403)
 
 
+def is_owner_or_superuser(request, obj) -> bool:
+    return request.user.is_superuser or (request.user.is_authenticated and request.user.id == obj.user_id)
+
+
+def counts_as_view(request, file, session_view) -> bool:
+    """A view is counted once per session, and never for the owner or a superuser."""
+    return bool(session_view) and not is_owner_or_superuser(request, file)
+
+
 def file_views_exhausted(request, file, session_view) -> bool:
     """
     True when a non-owner may no longer open the file because its max views
@@ -893,7 +903,7 @@ def file_views_exhausted(request, file, session_view) -> bool:
     """
     if not file.maxv or file.view < file.maxv or not session_view:
         return False
-    return not (request.user.is_superuser or (request.user.is_authenticated and request.user.id == file.user_id))
+    return not is_owner_or_superuser(request, file)
 
 
 def extract_gps_decimal(gps_info: dict):

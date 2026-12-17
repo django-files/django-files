@@ -842,6 +842,49 @@ class FileViewLimitTestCase(TestCase):
         Files.objects.filter(pk=self.file.pk).update(maxv=0, view=100)
         self.assertEqual(self.raw().status_code, 302)
 
+    def test_owner_and_superuser_views_not_counted(self):
+        Files.objects.filter(pk=self.file.pk).update(maxv=1)
+        superuser = CustomUser.objects.create_superuser(
+            username="viewadmin", email="viewadmin@test.com", password=TEST_PASSWORD  # nosec  # NOSONAR
+        )
+        for user in (self.owner, superuser):
+            client = self.client_class()
+            client.force_login(user)
+            self.assertEqual(self.raw(client).status_code, 302)
+            self.assertEqual(client.get(reverse("home:url-route", args=[self.file.name])).status_code, 200)
+        self.assertEqual(self.views(), 0)
+        # the single allowed view is still available to someone else
+        self.assertEqual(self.raw().status_code, 302)
+        self.assertEqual(self.views(), 1)
+
+
+class AlbumOwnerViewsTestCase(TestCase):
+    """Album owners don't use up their album's max views in the gallery."""
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.owner = CustomUser.objects.create_user(
+            username="albumviewowner", password=TEST_PASSWORD
+        )  # nosec  # NOSONAR
+        cls.album = Albums.objects.create(user=cls.owner, name="counted", maxv=1)
+
+    def gallery(self, client):
+        return client.get(reverse("home:files"), {"album": self.album.id})
+
+    def test_owner_gallery_view_not_counted(self):
+        self.client.force_login(self.owner)
+        self.assertEqual(self.gallery(self.client).status_code, 200)
+        self.album.refresh_from_db()
+        self.assertEqual(self.album.view, 0)
+        visitor = self.client_class()
+        self.assertEqual(self.gallery(visitor).status_code, 200)
+        self.album.refresh_from_db()
+        self.assertEqual(self.album.view, 1)
+        self.assertEqual(self.gallery(self.client_class()).status_code, 403)
+        # owner still exempt once exhausted
+        self.assertEqual(self.gallery(self.client).status_code, 200)
+
 
 class AlbumNameRedirectTestCase(TestCase):
     """/files/?album=<name> resolves safely when album names repeat across users."""
