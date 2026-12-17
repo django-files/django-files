@@ -59,6 +59,9 @@ USERNAME_REQUIRED = "Username is required."
 PASSKEY_REG_FAILED = "Passkey registration failed."
 PASSKEY_ALREADY_REGISTERED = "This passkey is already registered."
 SETUP_COMPLETE = "Setup has already been completed."
+# ?state= value a native client sends to mark its own login; the OAuth callback
+# reports it for a verified native login so post_login can label the session.
+NATIVE_AUTH_STATE = "iOSApp"
 
 provider_map = {
     "github": GithubOauth,
@@ -316,7 +319,7 @@ def oauth_callback(request, oauth_provider: str = ""):
         if response := pre_login(request, user, site_settings):
             return response
         login(request, user, backend=MODEL_BACKEND)
-        post_login(request)
+        post_oauth_login(request, native_auth)
         messages.info(request, f"Successfully logged in via oauth. {user.username} {user.get_name()}.")
         log.debug("OAuth Login Success: %s", user)
         # New web signups land on an interstitial to personalize their generated
@@ -361,6 +364,21 @@ def _format_browser_agent(ua) -> str:
 
 
 def post_login(request):
+    """Post-login bookkeeping where ``?state=`` on the request names the client."""
+    _record_login(request, request.GET.get("state"))
+
+
+def post_oauth_login(request, native_auth: bool):
+    """post_login for the OAuth callback.
+
+    Its ``?state=`` is the CSRF nonce, not a client name, so reading it would
+    label every browser login "<nonce> Application" with a mobile-length
+    session. Only a verified native login (consume_oauth_state) is a client.
+    """
+    _record_login(request, NATIVE_AUTH_STATE if native_auth else None)
+
+
+def _record_login(request, state):
     log.debug("post_login: %s", request.user.username)
     dispatch_webhook_event.delay(EVENT_USER_LOGIN, request.user.pk, build_user_payload(request.user))
     try:
@@ -368,7 +386,6 @@ def post_login(request):
         log.debug("agent: %s", agent)
         ua = parse(agent or "")
         log.debug("ua: %s", ua)
-        state = request.GET.get("state")
         mobile = is_mobile(request)
         if state or mobile:
             client = mobile.get("name", state) if mobile else state
