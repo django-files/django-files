@@ -586,6 +586,10 @@ def invites_view(request):
     View  /api/invites/
     """
     log.debug("%s - invites_view: is_secure: %s", request.method, request.is_secure())
+    # invites can grant superuser and arbitrary quotas; managed from the
+    # superuser-only site settings page, same gate as invite_detail_view
+    if not request.user.is_superuser:
+        return JsonResponse({"error": "Access Denied"}, status=403)
     if request.method == "POST":
         log.debug("request.headers: %s", request.headers)
         data = get_json_body(request)
