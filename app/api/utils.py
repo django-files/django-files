@@ -81,6 +81,11 @@ def serialize_users(users: List[CustomUser]) -> List[Dict[str, Any]]:
     return [serialize_user(user) for user in users]
 
 
+# fields that would reveal or open a password-protected file to a non-owner
+_LOCKED_BLANK_STR_FIELDS = ("password", "thumb", "info")
+_LOCKED_BLANK_JSON_FIELDS = ("exif", "meta")
+
+
 def _locked_for_viewer(file: Files, viewer) -> bool:
     """
     True when `viewer` must not get anything that opens a password-protected
@@ -108,12 +113,10 @@ def extract_files(q: Files.objects, viewer=None):
         data["thumb"] = site_settings["site_url"] + file.thumb_path
         data["raw"] = site_settings["site_url"] + file.raw_path
         if locked:
-            # raw/preview still resolve, but only to the password-gated unlock page
-            data["password"] = ""
-            data["thumb"] = ""
-            data["exif"] = {}
-            data["meta"] = {}
-            data["info"] = ""
+            # raw/preview still resolve, but only to the password-gated unlock page;
+            # blank (not drop) the fields so row shape stays the same for the UI
+            data.update(dict.fromkeys(_LOCKED_BLANK_STR_FIELDS, ""))
+            data.update(dict.fromkeys(_LOCKED_BLANK_JSON_FIELDS, {}))
         data["date"] = file.date
         albums = list(file.albums.all())
         data["albums"] = [a.id for a in albums]
