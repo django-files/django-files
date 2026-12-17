@@ -1,13 +1,17 @@
 import io
+import json
 import logging
 import os
 import shutil
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import patch
 
 from api.views import gen_short
 from channels.testing import ChannelsLiveServerTestCase
 from django.conf import settings
+from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.test import TestCase, override_settings
@@ -21,8 +25,11 @@ from home.tasks import (
     process_stats,
 )
 from home.util.file import LocalFile, process_file
+from home.util.image import ImageProcessor
 from oauth.models import CustomUser
+from PIL import ExifTags, Image, TiffImagePlugin
 from playwright.sync_api import sync_playwright
+from settings.managers import CACHE_KEY as SITE_SETTINGS_CACHE_KEY
 from settings.models import SiteSettings
 
 log = logging.getLogger("app")
@@ -436,6 +443,88 @@ class ProcessFileMemorySafetyTests(TestCase):
                 file = process_file("recording.bin", LocalFile(src.name), self.user.id)
                 self.assertTrue(os.path.exists(src.name))
             self.assertEqual(file.size, len(payload))
+
+
+class ExifJsonSafetyTests(TestCase):
+    """
+    The exif JSONField has a CHECK (JSON_VALID(exif)) constraint on SQLite, and
+    json.dumps writes NaN/Infinity as bare tokens that are not valid JSON. A
+    photo with a 0/0 rational in its GPS IFD (seen on Pixel photos) made
+    IFDRational float to NaN under Pillow 13+ (older Pillow raised
+    ZeroDivisionError, which cast() already handled) and every upload of it
+    failed with an IntegrityError / 500.
+    """
+
+    def setUp(self):
+        # process_file builds a webhook payload from the site url after saving.
+        # loaddata bypasses SiteSettings.save(), so drop any cached settings object.
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cache.delete(SITE_SETTINGS_CACHE_KEY)
+
+    @staticmethod
+    def float_behavior(pillow_13: bool):
+        """
+        pillow_13=True makes float(IFDRational) return the stored value (NaN
+        for n/0) like Pillow 13+; False leaves the installed Pillow untouched.
+        """
+        if not pillow_13:
+            return nullcontext()
+        return patch.object(TiffImagePlugin.IFDRational, "__float__", lambda self: float(self._val), create=True)
+
+    @staticmethod
+    def zero_gps_jpeg() -> bytes:
+        exif = Image.Exif()
+        exif[ExifTags.IFD.GPSInfo] = {
+            ExifTags.GPS.GPSVersionID: (2, 3, 0, 0),
+            ExifTags.GPS.GPSTimeStamp: (TiffImagePlugin.IFDRational(0, 0),) * 3,
+        }
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), "red").save(buf, format="JPEG", exif=exif)
+        return buf.getvalue()
+
+    def assert_valid_json(self, value):
+        try:
+            json.dumps(value, allow_nan=False)
+        except ValueError as error:
+            self.fail(f"not valid JSON: {error}")
+
+    def test_cast_replaces_non_finite_floats(self):
+        for pillow_13 in (False, True):
+            with self.subTest(pillow_13=pillow_13), self.float_behavior(pillow_13):
+                result = ImageProcessor.cast(
+                    {
+                        "nan": float("nan"),
+                        "inf": float("inf"),
+                        "-inf": float("-inf"),
+                        "rational": TiffImagePlugin.IFDRational(0, 0),
+                        "nested": {"7": (TiffImagePlugin.IFDRational(0, 0), float("nan"))},
+                    }
+                )
+                self.assert_valid_json(result)
+                self.assertEqual(result["nan"], 0)
+                self.assertEqual(result["inf"], 0)
+                self.assertEqual(result["-inf"], 0)
+                self.assertEqual(result["rational"], 0)
+                self.assertEqual(result["nested"]["7"], (0, 0))
+
+    def test_cast_keeps_finite_values(self):
+        for pillow_13 in (False, True):
+            with self.subTest(pillow_13=pillow_13), self.float_behavior(pillow_13):
+                self.assertEqual(ImageProcessor.cast(TiffImagePlugin.IFDRational(1, 4)), 0.25)
+                self.assertEqual(ImageProcessor.cast((TiffImagePlugin.IFDRational(3, 1), 1.5)), (3.0, 1.5))
+                self.assertEqual(ImageProcessor.cast(0.0), 0.0)
+
+    def test_upload_with_zero_denominator_gps_rational(self):
+        user = CustomUser.objects.create_user(username="exifjsonuser", password=TEST_PASSWORD)
+        for pillow_13 in (False, True):
+            with self.subTest(pillow_13=pillow_13):
+                with tempfile.TemporaryDirectory() as media_root, override_settings(MEDIA_ROOT=media_root):
+                    with self.float_behavior(pillow_13):
+                        file = process_file(f"zero-gps-{pillow_13}.jpg", io.BytesIO(self.zero_gps_jpeg()), user.id)
+                    file.refresh_from_db()
+                    self.assertEqual(file.mime, "image/jpeg")
+                    self.assert_valid_json(file.exif)
+                    self.assertEqual(file.exif["GPSInfo"]["7"], [0, 0, 0])
 
 
 class FilesTestCase(TestCase):
