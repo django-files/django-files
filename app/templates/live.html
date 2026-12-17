@@ -116,9 +116,9 @@
                             <div class="col-md d-flex justify-content-between align-items-center">
                                 <span class="d-inline-flex align-items-center gap-2">
                                     {% if stream.is_live %}
-                                    <strong id="stream-status-badge" class="m-0 text-danger fw-bold text-glow">Live</strong>
+                                    <strong id="stream-status-badge" class="m-0 text-danger fw-bold text-glow" data-watch-stream="{{ stream.name }}">Live</strong>
                                     {% else %}
-                                    <strong id="stream-status-badge" class="m-0 text-secondary fw-bold">Offline</strong>
+                                    <strong id="stream-status-badge" class="m-0 text-secondary fw-bold" data-watch-stream="{{ stream.name }}">Offline</strong>
                                     {% endif %}
                                     <i id="stream-public-badge"
                                        class="fa-solid fa-lock text-warning{% if stream.public %} d-none{% endif %}"

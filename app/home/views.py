@@ -30,6 +30,7 @@ from home.util.misc import redact_log
 from home.util.nginx import set_hls_cookies
 from home.util.s3 import use_s3
 from home.util.storage import fetch_file, fetch_raw_file
+from home.util.stream_access import remember_password_grant
 from home.util.tags import tag_names
 from oauth.forms import UserForm
 from oauth.models import CustomUser, UserInvites
@@ -156,6 +157,9 @@ def live_view(request, key):
     is_owner = request.user.is_authenticated and (stream.user_id == request.user.id or request.user.is_superuser)
     if gate := _stream_password_gate(request, stream, is_owner):
         return gate
+    if stream.password and not is_owner:
+        # lets this browser's WebSocket join the stream chat (see HomeConsumer)
+        remember_password_grant(request.session, stream)
     chat_user_info = _chat_user_info(request, stream)
     site_url = site_settings_processor(request)["site_settings"]["site_url"]
     context = {

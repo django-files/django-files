@@ -1,5 +1,4 @@
 import io
-import ipaddress
 import json
 import logging
 import operator
@@ -63,12 +62,20 @@ from home.tasks import (
     stream_status_websocket,
 )
 from home.util.auth import create_api_token, hash_token
-from home.util.file import LocalFile, album_allows_public_upload, process_file
+from home.util.client_ip import trusted_client_ip
+from home.util.file import (
+    UPLOAD_OPTION_KEYS,
+    UPLOAD_OPTION_RENAMES,
+    LocalFile,
+    album_allows_public_upload,
+    process_file,
+)
 from home.util.misc import anytobool, human_read_to_byte, redact_log, sanitize_log_value
 from home.util.nginx import sign_hls_cookie, verify_hls_cookie
 from home.util.quota import process_storage_quotas, remaining_quota_bytes
 from home.util.rand import rand_string
 from home.util.storage import file_name_error, file_rename
+from home.util.stream_access import notify_stream_access_changed
 from home.util.stream_record import delete_recording_file
 from home.util.tags import add_entity_tag, clean_tag_names
 from home.util.urls import PublicOnlyTransport, remote_url_error
@@ -220,40 +227,8 @@ def auth_from_token(view=None, no_fail=False):
         return lambda func: auth_from_token(func, no_fail)
 
 
-def _parse_trusted_proxies():
-    networks = []
-    for cidr in getattr(settings, "TRUSTED_PROXIES", []):
-        try:
-            networks.append(ipaddress.ip_network(cidr.strip(), strict=False))
-        except ValueError:
-            log.warning("TRUSTED_PROXIES: invalid entry ignored: %r", cidr)
-    return networks
-
-
-_TRUSTED_PROXY_NETWORKS = _parse_trusted_proxies()
-
-
 def _client_ip(request):
-    remote = request.META.get("REMOTE_ADDR", "unknown")
-    if not _TRUSTED_PROXY_NETWORKS:
-        return remote
-    try:
-        remote_addr = ipaddress.ip_address(remote)
-    except ValueError:
-        return remote
-    if not any(remote_addr in net for net in _TRUSTED_PROXY_NETWORKS):
-        return remote
-    # Walk XFF right-to-left, skip trusted hops, return first untrusted IP.
-    xff = request.META.get("HTTP_X_FORWARDED_FOR", "")
-    candidates = [h.strip() for h in xff.split(",") if h.strip()]
-    for candidate in reversed(candidates):
-        try:
-            addr = ipaddress.ip_address(candidate)
-        except ValueError:
-            continue
-        if not any(addr in net for net in _TRUSTED_PROXY_NETWORKS):
-            return candidate
-    return remote
+    return trusted_client_ip(request.META.get("REMOTE_ADDR", "unknown"), request.META.get("HTTP_X_FORWARDED_FOR", ""))
 
 
 def ip_rate_limit(rate="10/m"):
@@ -2251,8 +2226,11 @@ def stream_detail_view(request, name: str = None):
             if stream.user != request.user and not request.user.is_superuser:
                 return HttpResponse(status=403)
             data = get_json_body(request)
+            access_before = (stream.public, stream.password)
             _apply_stream_patch(stream, data, request)
             stream.save()
+            if (stream.public, stream.password) != access_before:
+                notify_stream_access_changed(stream.name)
             return JsonResponse(extract_streams([stream], request.user.id)[0])
     except Exception as error:
         log.exception(error)
@@ -2347,33 +2325,17 @@ def get_json_body(request):
 
 def parse_headers(headers: dict, **kwargs) -> dict:
     # TODO: Review This Function
-    allowed = [
-        "format",
-        "embed",
-        "password",
-        "private",
-        "strip-gps",
-        "strip-exif",
-        "auto-password",
-        "expr",
-        "avatar",
-        "albums",
-        "tags",
-        "info",
-    ]
     data = {}
     # TODO: IMPORTANT: Determine why these values are not 1:1 - meta_preview:embed
-    difference_mapping = {"embed": "meta_preview"}
-    for key in allowed:
+    for key in UPLOAD_OPTION_KEYS:
         if key in headers:
             value = headers[key]
-            if key in difference_mapping:
-                key = difference_mapping[key]
+            key = UPLOAD_OPTION_RENAMES.get(key, key)
             data[key.replace("-", "_")] = value
     for key, value in kwargs.items():
         key = key.lower()
-        if key in allowed:
-            key = difference_mapping.get(key, key)
+        if key in UPLOAD_OPTION_KEYS:
+            key = UPLOAD_OPTION_RENAMES.get(key, key)
             data[key.replace("-", "_")] = value
     return data
 

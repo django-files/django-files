@@ -40,6 +40,36 @@ log = logging.getLogger("app")
 OCTET_STREAM = "application/octet-stream"
 IMAGE_THUMB_MIMES = ("image/jpe", "image/jpg", "image/jpeg", "image/webp")
 
+# Upload options a client may set (HTTP upload headers/fields and the WebSocket
+# paste method). process_file passes leftover kwargs to Files(**kwargs), so
+# client input must be reduced to these keys first.
+UPLOAD_OPTION_KEYS = (
+    "format",
+    "embed",
+    "password",
+    "private",
+    "strip-gps",
+    "strip-exif",
+    "auto-password",
+    "expr",
+    "avatar",
+    "albums",
+    "tags",
+    "info",
+)
+UPLOAD_OPTION_RENAMES = {"embed": "meta_preview"}
+
+
+def upload_options(options: dict) -> dict:
+    """Reduce client-supplied options to UPLOAD_OPTION_KEYS as process_file kwargs."""
+    data = {}
+    for key, value in options.items():
+        key = str(key).lower().replace("_", "-")
+        if key in UPLOAD_OPTION_KEYS:
+            key = UPLOAD_OPTION_RENAMES.get(key, key)
+            data[key.replace("-", "_")] = value
+    return data
+
 
 class LocalFile:
     """
