@@ -8,6 +8,7 @@ allowlist instead of trusting the converter.
 
 import html
 import re
+from collections import Counter
 from html.parser import HTMLParser
 
 import markdown
@@ -87,7 +88,7 @@ def sanitize_html(raw: str) -> str:
     parser = _Sanitizer()
     parser.feed(raw or "")
     parser.close()
-    return "".join(parser.parts)
+    return parser.render()
 
 
 def _safe_url(value: str) -> bool:
@@ -136,10 +137,20 @@ def _render_attrs(tag: str, attrs) -> str:
 
 
 class _Sanitizer(HTMLParser):
+    """Re-emit only allowlisted tags, and always as a balanced tree.
+
+    The preview page puts this output inside a host element, so a tag left open
+    (an unclosed <a>, <td>, ...) would swallow the page chrome that follows it.
+    Track the open allowed tags, ignore end tags that match nothing, close
+    whatever sits above a matching end tag, and close the leftovers at the end.
+    """
+
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self._skip = 0
+        self._open: list[str] = []
+        self._depth: Counter[str] = Counter()  # open count per tag, so end tags match in O(1)
 
     def handle_starttag(self, tag, attrs):
         self._start(tag, attrs, close=False)
@@ -155,18 +166,34 @@ class _Sanitizer(HTMLParser):
             return
         if self._skip or tag not in _ALLOWED_TAGS:
             return
-        void = close or tag in _VOID_TAGS
-        slash = " /" if void else ""
-        self.parts.append(f"<{tag}{_render_attrs(tag, attrs)}{slash}>")
+        opening = f"<{tag}{_render_attrs(tag, attrs)}"
+        if tag in _VOID_TAGS:
+            self.parts.append(f"{opening} />")
+        elif close:
+            # Browsers read <p /> as an open tag, so spell out the empty element.
+            self.parts.append(f"{opening}></{tag}>")
+        else:
+            self.parts.append(f"{opening}>")
+            self._open.append(tag)
+            self._depth[tag] += 1
 
     def handle_endtag(self, tag):
         tag = tag.lower()
-        if tag in _DROP_CONTENT and self._skip:
-            self._skip -= 1
-            return
-        if self._skip or tag not in _ALLOWED_TAGS or tag in _VOID_TAGS:
-            return
-        self.parts.append(f"</{tag}>")
+        if tag in _DROP_CONTENT:
+            self._skip = max(self._skip - 1, 0)
+        elif not self._skip and self._depth[tag]:
+            self._close_through(tag)
+
+    def _close_through(self, tag: str):
+        top = None
+        while top != tag:
+            top = self._open.pop()
+            self._depth[top] -= 1
+            self.parts.append(f"</{top}>")
+
+    def render(self) -> str:
+        leftovers = "".join(f"</{tag}>" for tag in reversed(self._open))
+        return "".join(self.parts) + leftovers
 
     def handle_data(self, data):
         if not self._skip:
