@@ -168,10 +168,11 @@ class UserInvites(models.Model):
     def is_valid(self):
         if self.max_uses and self.uses >= self.max_uses:
             return False
-        if self.expire:
-            delta = timezone.now() - self.created_at
-            if self.expire <= delta.seconds:
-                return False
+        # total_seconds, not timedelta.seconds: .seconds is only the 0-86399
+        # component, so an expire of a day or more never fired and a shorter
+        # window became valid again after each day boundary.
+        if self.expire and self.expire <= (timezone.now() - self.created_at).total_seconds():
+            return False
         return True
 
     def expire_date(self):

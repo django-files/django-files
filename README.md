@@ -329,6 +329,7 @@ You can parse the URL with JSON keys `url` or Zipline style `files[0]`
 | TUS_CHUNK_MB                          | tus upload chunk size (MB) [^3]   | `90`                                                 |
 | TUS_EXPIRE_HOURS                      | Sweep abandoned tus uploads after | `24`                                                 |
 | TUS_HOOK_SECRET                       | Override tusd hook secret [^2]    | `random-string`                                      |
+| RECORD_HOOK_SECRET                    | Override recording hook secret    | `random-string`                                      |
 | TUS_DISK_HEADROOM_MB                  | Min free disk left after upload   | `1024`                                               |
 | CELERY_WORKER_MAX_MEMORY_PER_CHILD_KB | Recycle a worker past this RSS    | `1048576`                                            |
 | CELERY_TASK_SOFT_TIME_LIMIT           | Graceful task timeout (s) [^4]    | `1500`                                               |

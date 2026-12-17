@@ -8,7 +8,7 @@ from decouple import config
 from django.shortcuts import HttpResponseRedirect
 from oauth.models import Discord
 from oauth.providers.base import BaseOauth
-from oauth.providers.helpers import is_super_id
+from oauth.providers.helpers import append_oauth_state, is_super_id
 
 provider = "discord"
 log = logging.getLogger(f"app.{provider}")
@@ -59,7 +59,7 @@ class DiscordOauth(BaseOauth):
         request.session["oauth_provider"] = provider
         if request.user.is_authenticated:
             request.session["oauth_claim_username"] = request.user.username
-        return HttpResponseRedirect(cls.get_login_url(site_settings))
+        return HttpResponseRedirect(append_oauth_state(request, cls.get_login_url(site_settings)))
 
     @classmethod
     def redirect_webhook(cls, request, site_settings) -> HttpResponseRedirect:
@@ -73,7 +73,7 @@ class DiscordOauth(BaseOauth):
         }
         url_params = urllib.parse.urlencode(params)
         url = f"{cls.api_url}/oauth2/authorize?{url_params}"
-        return HttpResponseRedirect(url)
+        return HttpResponseRedirect(append_oauth_state(request, url))
 
     @classmethod
     def get_token(cls, site_settings, code: str) -> dict:

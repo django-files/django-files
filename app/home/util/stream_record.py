@@ -1,12 +1,58 @@
+import hmac
 import logging
 import os
+import re
 from typing import Optional
+
+from django.conf import settings
 
 log = logging.getLogger("app")
 
 # Must match nginx/record.conf's record_path — the shared media_dir volume
 # mounted at /data/media in the nginx, app, and worker containers.
 RECORD_DIR = "/data/media/record"
+# nginx-rtmp names files `{name}{record_suffix}` and record_suffix is
+# `-%y%m%d-%T.flv`. Require that exact suffix so a callback for one stream
+# cannot delete or import another stream's file (`a` must not match `a-victim-...`).
+_STREAM_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_RECORD_SUFFIX = re.compile(r"-\d{6}-\d{2}:\d{2}:\d{2}\.flv$")
+
+
+def record_hook_secret() -> str:
+    """Shared secret nginx-rtmp puts in the on_record_done path.
+
+    RECORD_HOOK_SECRET overrides the file the nginx entrypoint writes on the
+    shared media volume. Empty means fail closed.
+    """
+    if settings.RECORD_HOOK_SECRET:
+        return settings.RECORD_HOOK_SECRET
+    try:
+        with open(settings.RECORD_HOOK_SECRET_FILE) as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def record_hook_secret_valid(provided: str) -> bool:
+    secret = record_hook_secret()
+    if not secret or not provided:
+        return False
+    return hmac.compare_digest(secret, provided)
+
+
+def recording_for_stream(path: str, name: str) -> Optional[str]:
+    """Resolved recording path, or None unless it is this stream's own file."""
+    if not name or not _STREAM_NAME.fullmatch(name):
+        return None
+    resolved = validate_recording_path(path)
+    if not resolved:
+        return None
+    base = os.path.basename(resolved)
+    prefix = f"{name}-"
+    if not base.startswith(prefix) or not _RECORD_SUFFIX.fullmatch(base[len(name) :]):
+        log.warning("recording_for_stream: path %s does not belong to stream %s", path, name)
+        return None
+    return resolved
 
 
 def validate_recording_path(path: str) -> Optional[str]:

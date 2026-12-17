@@ -32,6 +32,28 @@ fi
 chown 1000:1000 /data/media/db/tus-hook.secret
 chmod 600 /data/media/db/tus-hook.secret
 
+# Shared secret for nginx-rtmp's on_record_done callback. Same containment as
+# the tus hook: the public server 404s /api/stream/record/, and the app rejects
+# a call that does not carry this secret. Alphanumeric so it is safe in the
+# notify URL path and in the sed substitution below.
+record_secret_file="/data/media/db/record-hook.secret"
+if [ -n "${RECORD_HOOK_SECRET}" ]; then
+    printf '%s' "${RECORD_HOOK_SECRET}" > "${record_secret_file}"
+elif [ ! -s "${record_secret_file}" ]; then
+    echo "Created record hook secret: ${record_secret_file}"
+    tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 50 > "${record_secret_file}"
+fi
+chown 1000:1000 "${record_secret_file}"
+chmod 600 "${record_secret_file}"
+record_secret=$(cat "${record_secret_file}")
+case "${record_secret}" in
+    *[!A-Za-z0-9]*|'')
+        echo "RECORD_HOOK_SECRET must be non-empty and alphanumeric"
+        exit 1
+        ;;
+esac
+sed "s/{{record_hook_secret}}/${record_secret}/g" -i /opt/nginx/record.conf
+
 if [ -n "${SECRET}" ] || [ -n "${SECRET_KEY}" ];then
     echo "Writing Secret Key Variable to File: /data/media/db/secret.key"
     printf "%s" "${SECRET}${SECRET_KEY}" > /data/media/db/secret.key

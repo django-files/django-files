@@ -36,6 +36,7 @@ from oauth.providers.discord import DiscordOauth
 from oauth.providers.github import GithubOauth
 from oauth.providers.google import GoogleOauth
 from oauth.providers.helpers import (
+    consume_oauth_state,
     get_login_redirect_url,
     get_next_url,
     get_or_create_user,
@@ -271,7 +272,10 @@ def oauth_callback(request, oauth_provider: str = ""):
             messages.warning(request, "User aborted or no code in response...")
             return HttpResponseRedirect(get_login_redirect_url(request))
 
-        native_auth = request.GET.get("state") == "iOSApp"
+        accepted, native_auth = consume_oauth_state(request)
+        if not accepted:
+            messages.error(request, "Login could not be verified. Please try again.")
+            return HttpResponseRedirect(get_login_redirect_url(request))
         provider = oauth_provider if oauth_provider else request.session.get("oauth_provider")
         log.debug("oauth_callback: provider: %s", provider)
         log.debug("Native App Auth: %s", native_auth)

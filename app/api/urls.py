@@ -55,7 +55,7 @@ urlpatterns = [
     path("stream/auth/", views.stream_auth_view, name="stream-auth"),
     path("stream/ingest/", views.stream_ingest_view, name="stream-ingest"),
     path("stream/done/", views.stream_done_view, name="stream-done"),
-    path("stream/record/", views.stream_record_done_view, name="stream-record-done"),
+    path("stream/record/<str:secret>/", views.stream_record_done_view, name="stream-record-done"),
     path("stream/create/", views.stream_create_view, name="stream-create"),
     path("stream/<str:name>/rotate-token/", views.stream_rotate_token_view, name="stream-rotate-token"),
     path(
