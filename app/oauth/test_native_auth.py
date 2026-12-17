@@ -9,7 +9,7 @@ from django.core.management import call_command
 from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 from djangofiles.test_utils import TEST_PASSWORD, WRONG_PASSWORD
-from oauth.models import ApiToken, CustomUser, Github, PasskeyCredential
+from oauth.models import ApiToken, CustomUser, Github, PasskeyCredential, UserInvites
 from oauth.views import post_login
 from settings.managers import CACHE_KEY as SITE_SETTINGS_CACHE_KEY
 from settings.models import SiteSettings
@@ -171,6 +171,33 @@ class NativeMarkerTest(_NativeAuthCase):
         response = self.client.get(reverse("oauth:webhook"))
         self.assertEqual(response.status_code, 302)
         self.assertFalse(parse_qs(urlsplit(response["Location"]).query)["state"][0].startswith("iOSApp."))
+        self.assertIsNone(self.marker())
+
+    def test_invite_signup_ignores_a_stale_marker(self):
+        # Marker left behind by a crafted /oauth/?state=iOSApp link, then a
+        # visitor follows a real invite link. Invite signups are never native.
+        invite = UserInvites.objects.create(owner=self.user)
+        self.client.get(NATIVE_LOGIN_PAGE)
+        self.assertEqual(self.marker(), "iOSApp")
+        invite_url = reverse("home:invite-oauth", kwargs={"invite": invite.invite, "provider": "github"})
+        state = self.provider_state(invite_url)
+        self.assertFalse(state.startswith("iOSApp."))
+        self.assertIsNone(self.marker())
+        self.assertEqual(self.client.session["oauth_invite"], invite.invite)
+
+        # The new account lands on the web username step, not on a
+        # djangofiles:// handoff with a freshly minted API token.
+        response = self.callback(state, account=_stub_provider_account("7777"))
+        self.assertEqual(response["Location"], reverse("oauth:username"))
+        self.assertEqual(ApiToken.objects.count(), 0)
+
+    def test_invite_link_cannot_start_a_native_flow(self):
+        # Unlike /oauth/<provider>/, the invite entry point has no native form:
+        # ?state=iOSApp on it must not mark the flow native either.
+        invite = UserInvites.objects.create(owner=self.user)
+        invite_url = reverse("home:invite-oauth", kwargs={"invite": invite.invite, "provider": "github"})
+        state = self.provider_state(invite_url + "?state=iOSApp")
+        self.assertFalse(state.startswith("iOSApp."))
         self.assertIsNone(self.marker())
 
     def test_password_login_clears_the_marker(self):

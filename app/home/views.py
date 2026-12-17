@@ -38,6 +38,7 @@ from oauth.models import CustomUser, UserInvites
 from oauth.providers.discord import DiscordOauth
 from oauth.providers.github import GithubOauth
 from oauth.providers.google import GoogleOauth
+from oauth.views import NATIVE_AUTH_SESSION_KEY
 from settings.context_processors import site_settings_processor
 from settings.models import SiteSettings
 from webpush.models import PushInformation
@@ -540,6 +541,9 @@ def invite_oauth_view(request, invite: str, provider: str):
     if not provider_cls:
         return HttpResponse(status=400)
     request.session["oauth_invite"] = invite
+    # An invite signup is never a native handoff. Drop any marker an earlier
+    # login-page visit left, or the nonce below would be issued as iOSApp.<nonce>.
+    request.session.pop(NATIVE_AUTH_SESSION_KEY, None)
     return provider_cls.redirect_login(request, site_settings)
 
 
