@@ -1,15 +1,19 @@
+import hmac
 import logging
 import secrets
 import uuid
 from typing import Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from decouple import Csv, config
 from django.db import IntegrityError, transaction
 from django.urls import reverse
+from django.utils.http import url_has_allowed_host_and_scheme
 from oauth.models import CustomUser
 from settings.models import SiteSettings
 
 log = logging.getLogger("app")
+_HOME_URL_NAME = "home:index"
 
 # AbstractUser.username is max_length=150; keep headroom for a uniqueness suffix.
 _USERNAME_MAX = 150
@@ -101,6 +105,70 @@ def get_or_create_user(
     return None
 
 
+def safe_redirect_target(request, candidate: str | None) -> str:
+    """Same-host or relative URL, otherwise the home page.
+
+    Login stores `next` and Referer and later redirects there. An unchecked
+    value is an open redirect.
+    """
+    if candidate and url_has_allowed_host_and_scheme(
+        candidate,
+        allowed_hosts={request.get_host()},
+        require_https=request.is_secure(),
+    ):
+        return candidate
+    return reverse(_HOME_URL_NAME)
+
+
+def issue_oauth_state(request) -> str:
+    """CSRF nonce for a browser OAuth redirect. Stored until the callback consumes it."""
+    nonce = secrets.token_urlsafe(32)
+    request.session["oauth_state"] = nonce
+    # Login page opened by the native client: keep the iOSApp marker and still bind a nonce.
+    if request.session.get("native_auth_state") == "iOSApp":
+        return f"iOSApp.{nonce}"
+    return nonce
+
+
+def append_oauth_state(request, url: str) -> str:
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query["state"] = issue_oauth_state(request)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
+def _state_matches(left: str, right: str) -> bool:
+    # compare_digest rejects non-ASCII str (it encodes as ASCII). Compare bytes
+    # so a crafted state is a mismatch, not a TypeError that the callback logs.
+    try:
+        return hmac.compare_digest(left.encode(), right.encode())
+    except (AttributeError, UnicodeError):
+        return False
+
+
+def consume_oauth_state(request) -> tuple[bool, bool]:
+    """Return (accepted, native_auth). Always consumes the expected nonce.
+
+    Browser logins and account-linking must present the nonce issued by
+    redirect_login. Native clients start at /oauth/<provider>/?state=iOSApp so
+    the nonce is in their cookie jar; the callback then sees iOSApp.<nonce>.
+    A bare state=iOSApp is rejected — it has no nonce, so it was a login-CSRF
+    oracle. native_auth_state is cleared here so a later web login is not
+    handed back as a native-scheme redirect.
+    """
+    state = request.GET.get("state") or ""
+    expected = request.session.pop("oauth_state", None)
+    request.session.pop("native_auth_state", None)
+    request.session.modified = True
+    if expected and _state_matches(state, f"iOSApp.{expected}"):
+        request.session.pop("oauth_claim_username", None)
+        return True, True
+    if expected and _state_matches(state, expected):
+        return True, False
+    request.session.pop("oauth_claim_username", None)
+    return False, False
+
+
 def get_next_url(request) -> str:
     """
     Determine 'next' parameter
@@ -111,21 +179,21 @@ def get_next_url(request) -> str:
         return reverse("settings:welcome")
     if "next" in request.GET:
         log.debug("next in request.GET: %s", str(request.GET["next"]))
-        return str(request.GET["next"])
+        return safe_redirect_target(request, request.GET.get("next"))
     if "next" in request.POST:
         log.debug("next in request.POST: %s", str(request.POST["next"]))
-        return str(request.POST["next"])
+        return safe_redirect_target(request, request.POST.get("next"))
     if "login_next_url" in request.session:
         log.debug("login_next_url in request.session: %s", request.session["login_next_url"])
         url = request.session["login_next_url"]
         del request.session["login_next_url"]
         request.session.modified = True
-        return url
+        return safe_redirect_target(request, url)
     if "HTTP_REFERER" in request.META:
         log.debug("HTTP_REFERER in request.META: %s", request.META["HTTP_REFERER"])
-        return request.META["HTTP_REFERER"]
+        return safe_redirect_target(request, request.META["HTTP_REFERER"])
     log.info("----- get_next_url FAILED -----")
-    return reverse("home:index")
+    return reverse(_HOME_URL_NAME)
 
 
 def get_login_redirect_url(
@@ -141,8 +209,8 @@ def get_login_redirect_url(
         url = request.session["login_redirect_url"]
         del request.session["login_redirect_url"]
         request.session.modified = True
-        return url
-    return reverse("home:index")
+        return safe_redirect_target(request, url)
+    return reverse(_HOME_URL_NAME)
 
 
 def is_super_id(_id):

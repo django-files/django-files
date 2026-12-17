@@ -15,7 +15,6 @@ from django.http import HttpResponse, JsonResponse
 from django.shortcuts import HttpResponseRedirect, redirect, render
 from django.urls import reverse
 from django.utils import timezone
-from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from home.tasks import dispatch_webhook_event
@@ -36,9 +35,11 @@ from oauth.providers.discord import DiscordOauth
 from oauth.providers.github import GithubOauth
 from oauth.providers.google import GoogleOauth
 from oauth.providers.helpers import (
+    consume_oauth_state,
     get_login_redirect_url,
     get_next_url,
     get_or_create_user,
+    safe_redirect_target,
 )
 from settings.models import SiteSettings
 from ua_parser import parse
@@ -58,6 +59,10 @@ USERNAME_REQUIRED = "Username is required."
 PASSKEY_REG_FAILED = "Passkey registration failed."
 PASSKEY_ALREADY_REGISTERED = "This passkey is already registered."
 SETUP_COMPLETE = "Setup has already been completed."
+# ?state= value a native client sends to mark an entry request as its own, and
+# the session key that carries that mark to the callback / passkey completion.
+NATIVE_AUTH_STATE = "iOSApp"
+NATIVE_AUTH_SESSION_KEY = "native_auth_state"
 
 provider_map = {
     "github": GithubOauth,
@@ -88,6 +93,11 @@ def oauth_show(request):
         if not user or not site_settings.get_local_auth():
             return HttpResponse(status=401)
 
+        # A password login is never a native handoff; drop the marker the login
+        # page set so it cannot leak into a later provider or passkey login. A
+        # failed attempt returned above and keeps it, so a native client can
+        # still fall back to the passkey button on the same page.
+        request.session.pop(NATIVE_AUTH_SESSION_KEY, None)
         if response := pre_login(request, user, site_settings):
             return response
         login(request, user)
@@ -109,27 +119,36 @@ def oauth_show(request):
     if "next" in request.GET:
         log.debug("setting login_next_url to: %s", request.GET.get("next"))
         request.session["login_next_url"] = request.GET.get("next")
-    # Persist ?state=iOSApp from a native client opening the login page in a web
-    # auth session so AJAX ceremonies (passkey) can later return a native-scheme
+    # A native client opens the login page in a web auth session with
+    # ?state=iOSApp so AJAX ceremonies (passkey) can later return a native-scheme
     # redirect with a token. Cleared after consumption in those views.
-    if request.GET.get("state"):
-        request.session["native_auth_state"] = request.GET.get("state")
+    native_state = _remember_native_auth(request)
     # if request.META.get("HTTP_USER_AGENT", "").startswith("DjangoFiles iOS"):
     if is_mobile(request, "ios"):
         # If a native app is redirect to login in the app web view,
         # we need to tell the app the client is no longer authenticated
         log.debug("CustomSchemeRedirect: djangofiles://logout")
         return CustomSchemeRedirect("djangofiles://logout")
-    return render(request, "login.html", {"local": site_settings.get_local_auth()})
+    # native_state lets the provider buttons carry the marker forward, because
+    # starting a provider login resets it (see _remember_native_auth).
+    return render(request, "login.html", {"local": site_settings.get_local_auth(), "native_state": native_state})
 
 
-def _safe_redirect_target(request, candidate):
-    """Return candidate if it points at this host, else the home page."""
-    if candidate and url_has_allowed_host_and_scheme(
-        candidate, allowed_hosts={request.get_host()}, require_https=request.is_secure()
-    ):
-        return candidate
-    return reverse("home:index")
+def _remember_native_auth(request) -> str:
+    """Make the session's native marker describe only the current entry request.
+
+    Native clients open the login page or /oauth/<provider>/ with
+    ?state=iOSApp so the session cookie exists before the provider redirect;
+    the nonce is then iOSApp.<nonce>. Anything else (no state, or a value we do
+    not know) clears the marker, so a link someone else crafted earlier cannot
+    turn this browser login, or a settings-page provider link, into a native
+    handoff. Returns the marker when set, otherwise an empty string.
+    """
+    if request.GET.get("state") == NATIVE_AUTH_STATE:
+        request.session[NATIVE_AUTH_SESSION_KEY] = NATIVE_AUTH_STATE
+        return NATIVE_AUTH_STATE
+    request.session.pop(NATIVE_AUTH_SESSION_KEY, None)
+    return ""
 
 
 def _username_taken(username, user):
@@ -145,7 +164,7 @@ def oauth_username(request):
     auto-generated login handle (and display name). Decoupled from display name:
     leaving things as-is keeps the generated username. Safe to revisit later.
     """
-    default_next = _safe_redirect_target(request, request.session.get("login_redirect_url"))
+    default_next = safe_redirect_target(request, request.session.get("login_redirect_url"))
     if request.method == "GET":
         return render(
             request,
@@ -153,7 +172,7 @@ def oauth_username(request):
             {"next": default_next, "username": request.user.username, "first_name": request.user.first_name},
         )
 
-    next_url = _safe_redirect_target(request, request.POST.get("next") or default_next)
+    next_url = safe_redirect_target(request, request.POST.get("next") or default_next)
     request.session.pop("login_redirect_url", None)
     if request.POST.get("skip"):
         return redirect(next_url)
@@ -197,6 +216,7 @@ def oauth_discord(request):
     """
     View  /oauth/discord/
     """
+    _remember_native_auth(request)
     settings = SiteSettings.objects.settings()
     request.session["login_redirect_url"] = get_next_url(request)
     return DiscordOauth.redirect_login(request, settings)
@@ -206,6 +226,7 @@ def oauth_github(request):
     """
     View  /oauth/github/
     """
+    _remember_native_auth(request)
     settings = SiteSettings.objects.settings()
     request.session["login_redirect_url"] = get_next_url(request)
     return GithubOauth.redirect_login(request, settings)
@@ -215,6 +236,7 @@ def oauth_google(request):
     """
     View  /oauth/google/
     """
+    _remember_native_auth(request)
     settings = SiteSettings.objects.settings()
     request.session["login_redirect_url"] = get_next_url(request)
     return GoogleOauth.redirect_login(request, settings)
@@ -271,7 +293,10 @@ def oauth_callback(request, oauth_provider: str = ""):
             messages.warning(request, "User aborted or no code in response...")
             return HttpResponseRedirect(get_login_redirect_url(request))
 
-        native_auth = request.GET.get("state") == "iOSApp"
+        accepted, native_auth = consume_oauth_state(request)
+        if not accepted:
+            messages.error(request, "Login could not be verified. Please try again.")
+            return HttpResponseRedirect(get_login_redirect_url(request))
         provider = oauth_provider if oauth_provider else request.session.get("oauth_provider")
         log.debug("oauth_callback: provider: %s", provider)
         log.debug("Native App Auth: %s", native_auth)
@@ -311,7 +336,7 @@ def oauth_callback(request, oauth_provider: str = ""):
         if response := pre_login(request, user, site_settings):
             return response
         login(request, user, backend=MODEL_BACKEND)
-        post_login(request)
+        post_oauth_login(request, native_auth)
         messages.info(request, f"Successfully logged in via oauth. {user.username} {user.get_name()}.")
         log.debug("OAuth Login Success: %s", user)
         # New web signups land on an interstitial to personalize their generated
@@ -356,6 +381,21 @@ def _format_browser_agent(ua) -> str:
 
 
 def post_login(request):
+    """Post-login bookkeeping where ``?state=`` on the request names the client."""
+    _record_login(request, request.GET.get("state"))
+
+
+def post_oauth_login(request, native_auth: bool):
+    """post_login for the OAuth callback.
+
+    Its ``?state=`` is the CSRF nonce, not a client name, so reading it would
+    label every browser login "<nonce> Application" with a mobile-length
+    session. Only a verified native login (consume_oauth_state) is a client.
+    """
+    _record_login(request, NATIVE_AUTH_STATE if native_auth else None)
+
+
+def _record_login(request, state):
     log.debug("post_login: %s", request.user.username)
     dispatch_webhook_event.delay(EVENT_USER_LOGIN, request.user.pk, build_user_payload(request.user))
     try:
@@ -363,7 +403,6 @@ def post_login(request):
         log.debug("agent: %s", agent)
         ua = parse(agent or "")
         log.debug("ua: %s", ua)
-        state = request.GET.get("state")
         mobile = is_mobile(request)
         if state or mobile:
             client = mobile.get("name", state) if mobile else state
@@ -553,8 +592,8 @@ def passkey_auth_complete(request):
     # Native client (e.g. iOS web auth session): hand off via the djangofiles://
     # scheme with a freshly minted token so the app can store it directly,
     # mirroring oauth_callback's native-auth handoff.
-    native_state = request.session.pop("native_auth_state", None)
-    if native_state == "iOSApp":
+    native_state = request.session.pop(NATIVE_AUTH_SESSION_KEY, None)
+    if native_state == NATIVE_AUTH_STATE:
         token = create_api_token(user, request)
         return JsonResponse(
             {
@@ -915,6 +954,9 @@ def oauth_webhook(request):
     View  /oauth/webhook/
     """
     site_settings = SiteSettings.objects.settings()
+    # A settings-page webhook authorization is never native; drop any marker so
+    # the nonce issued below is not turned into iOSApp.<nonce>.
+    request.session.pop(NATIVE_AUTH_SESSION_KEY, None)
     # remember which settings page initiated the flow; site scope is superuser only
     scope = "site" if request.GET.get("scope") == "site" and request.user.is_superuser else "user"
     request.session["webhook_scope"] = scope

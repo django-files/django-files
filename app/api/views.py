@@ -78,7 +78,11 @@ from home.util.quota import process_storage_quotas, remaining_quota_bytes
 from home.util.rand import rand_string
 from home.util.storage import file_name_error, file_rename
 from home.util.stream_access import notify_stream_access_changed
-from home.util.stream_record import delete_recording_file
+from home.util.stream_record import (
+    delete_recording_file,
+    record_hook_secret_valid,
+    recording_for_stream,
+)
 from home.util.tags import add_entity_tag, clean_tag_names
 from home.util.urls import PublicOnlyTransport, remote_url_error
 from home.util.webhooks import (
@@ -93,9 +97,6 @@ from home.util.webhooks import (
     send_webhook,
 )
 from oauth.models import ApiToken, CustomUser, UserInvites
-from oauth.providers.discord import DiscordOauth
-from oauth.providers.github import GithubOauth
-from oauth.providers.google import GoogleOauth
 from oauth.views import post_login, pre_login
 from packaging import version
 from packaging.version import InvalidVersion
@@ -165,6 +166,7 @@ _TYPE_Q = {
 
 log = logging.getLogger("app")
 cache_seconds = 60 * 60 * 4
+_NATIVE_OAUTH_QUERY = "?state=iOSApp"
 
 json_error_message = "Error Parsing JSON Body"
 STREAM_NOT_FOUND_ERROR = "Stream not found."
@@ -1516,7 +1518,6 @@ def auth_methods(request):
     returns dictionary of configured auth methods, and branding for native client login pages
     """
     site_settings = SiteSettings.objects.settings()
-    state_string = "&state=iOSApp"
     methods = []
     site_url = site_settings.site_url if site_settings.site_url else f"{request.scheme}://{request.get_host()}"
     if site_settings.local_auth:
@@ -1534,12 +1535,15 @@ def auth_methods(request):
                 "url": site_url + reverse("oauth:login") + "?state=iOSApp&autopasskey=1",
             }
         )
+    # Start on our origin so the web auth session gets a cookie before the
+    # provider redirect. A bare state=iOSApp on the callback has no nonce and
+    # was a login-CSRF oracle; /oauth/<provider>/?state=iOSApp issues one.
     if site_settings.discord_client_id:
-        methods.append({"name": "discord", "url": DiscordOauth.get_login_url(site_settings) + state_string})
+        methods.append({"name": "discord", "url": site_url + reverse("oauth:discord") + _NATIVE_OAUTH_QUERY})
     if site_settings.github_client_id:
-        methods.append({"name": "github", "url": GithubOauth.get_login_url(site_settings) + state_string})
+        methods.append({"name": "github", "url": site_url + reverse("oauth:github") + _NATIVE_OAUTH_QUERY})
     if site_settings.google_client_id:
-        methods.append({"name": "google", "url": GoogleOauth.get_login_url(site_settings) + state_string})
+        methods.append({"name": "google", "url": site_url + reverse("oauth:google") + _NATIVE_OAUTH_QUERY})
     return JsonResponse({"authMethods": methods, "siteName": site_settings.site_title})
 
 
@@ -1839,18 +1843,34 @@ def stream_done_view(request):
 
 
 @csrf_exempt
-def stream_record_done_view(request):
+@require_http_methods(["GET", "POST"])
+def stream_record_done_view(request, secret: str = ""):
     """
-    View /stream/record/
+    View /api/hooks/stream-record/<secret>/
     Called by nginx-rtmp's on_record_done when a recording file is finalized.
     nginx records every live session unconditionally (record all;); this
     endpoint decides whether to keep it based on Stream.record.
+
+    The public nginx server 404s this path. nginx-rtmp calls app:9000 directly
+    and must present the shared hook secret in the path — nginx-rtmp drops a
+    query string already on the notify URL, so the secret cannot live in ?secret=.
+    The on-disk name must also be this stream's own recording; a callback for
+    one stream cannot delete or import another's file.
     """
+    if not record_hook_secret_valid(secret):
+        return HttpResponse(status=403)
     log.debug("stream_record_done_view: %s", redact_log(request.GET))
-    name = request.GET.get("name")
-    path = request.GET.get("path")
+    name = request.GET.get("name") or request.POST.get("name")
+    path = request.GET.get("path") or request.POST.get("path")
     if not name or not path:
         log.warning("stream_record_done_view: missing name or path: %s", sanitize_log_value(redact_log(request.GET)))
+        return HttpResponse(status=400)
+    resolved = recording_for_stream(path, name)
+    if not resolved:
+        log.warning(
+            "stream_record_done_view: rejected path for stream %s",
+            sanitize_log_value(name),
+        )
         return HttpResponse(status=400)
 
     try:
@@ -1859,17 +1879,17 @@ def stream_record_done_view(request):
         log.warning(
             "stream_record_done_view: unknown stream %s, discarding %s",
             sanitize_log_value(name),
-            sanitize_log_value(path),
+            sanitize_log_value(resolved),
         )
-        delete_recording_file(path)
+        delete_recording_file(resolved)
         return HttpResponse()
 
     history = StreamHistory.objects.filter(stream=stream, recording__isnull=True).order_by("-started_at").first()
     if not stream.record or not history:
-        delete_recording_file(path)
+        delete_recording_file(resolved)
         return HttpResponse()
 
-    import_stream_recording.delay(history.pk, path)
+    import_stream_recording.delay(history.pk, resolved)
     return HttpResponse()
 
 

@@ -329,6 +329,7 @@ You can parse the URL with JSON keys `url` or Zipline style `files[0]`
 | TUS_CHUNK_MB                          | tus upload chunk size (MB) [^3]   | `90`                                                 |
 | TUS_EXPIRE_HOURS                      | Sweep abandoned tus uploads after | `24`                                                 |
 | TUS_HOOK_SECRET                       | Override tusd hook secret [^2]    | `random-string`                                      |
+| RECORD_HOOK_SECRET                    | Override record hook secret [^5]  | `a1B2c3D4e5F6`                                       |
 | TUS_DISK_HEADROOM_MB                  | Min free disk left after upload   | `1024`                                               |
 | CELERY_WORKER_MAX_MEMORY_PER_CHILD_KB | Recycle a worker past this RSS    | `1048576`                                            |
 | CELERY_TASK_SOFT_TIME_LIMIT           | Graceful task timeout (s) [^4]    | `1500`                                               |
@@ -354,6 +355,13 @@ You can parse the URL with JSON keys `url` or Zipline style `files[0]`
     Image/video processing scales with whatever a user uploads; these bound the worst case
     instead of trying to predict it — see [docs/resource-sizing.md](docs/resource-sizing.md) for
     how to size worker memory/concurrency for the file sizes you expect.
+
+[^5]:
+    Optional. nginx-rtmp's `on_record_done` callback carries a shared secret in the URL path; by
+    default one is auto-generated on the shared media volume at startup
+    (`/data/media/db/record-hook.secret`). Set this only to override it, on both nginx and the
+    app. **Alphanumeric only** (`A-Z`, `a-z`, `0-9`): any other value (for example one with a
+    hyphen) is rejected and the nginx container refuses to start.
 
 ## Database
 

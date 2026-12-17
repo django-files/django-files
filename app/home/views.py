@@ -3,7 +3,6 @@ import logging
 from fractions import Fraction
 from urllib.parse import quote, urlparse
 
-import markdown
 from api.views import auth_from_token, ip_rate_limit, parse_expire, process_file_upload
 from django.conf import settings as django_settings
 from django.contrib import messages
@@ -27,6 +26,7 @@ from django.views.decorators.vary import vary_on_cookie
 from home.models import Albums, Files, ShortURLs, Stream
 from home.tasks import clear_shorts_cache, process_stats
 from home.util.file import album_allows_public_upload
+from home.util.markdown import render_markdown
 from home.util.misc import redact_log
 from home.util.nginx import set_hls_cookies
 from home.util.s3 import use_s3
@@ -38,6 +38,7 @@ from oauth.models import CustomUser, UserInvites
 from oauth.providers.discord import DiscordOauth
 from oauth.providers.github import GithubOauth
 from oauth.providers.google import GoogleOauth
+from oauth.views import NATIVE_AUTH_SESSION_KEY
 from settings.context_processors import site_settings_processor
 from settings.models import SiteSettings
 from webpush.models import PushInformation
@@ -540,6 +541,9 @@ def invite_oauth_view(request, invite: str, provider: str):
     if not provider_cls:
         return HttpResponse(status=400)
     request.session["oauth_invite"] = invite
+    # An invite signup is never a native handoff. Drop any marker an earlier
+    # login-page visit left, or the nonce below would be issued as iOSApp.<nonce>.
+    request.session.pop(NATIVE_AUTH_SESSION_KEY, None)
     return provider_cls.redirect_login(request, site_settings)
 
 
@@ -842,7 +846,7 @@ def _preview_render_ctx(file, ctx: dict) -> dict:
     if file.mime == "text/markdown" or file.name.lower().endswith((".md", ".markdown")):
         log.debug("MARKDOWN")
         md_text = _read_file_text(file)
-        ctx["markdown"] = markdown.markdown(md_text, extensions=["extra", "toc"])
+        ctx["markdown"] = render_markdown(md_text)
         ctx["render"] = "markdown"
     elif file.mime.startswith("text/") or file.mime in CODE_MIMES:
         log.debug("CODE")

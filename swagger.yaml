@@ -121,6 +121,19 @@ paths:
         Returns the authentication methods configured on this server (local,
         passkey, discord, github, google) with their login URLs, plus the site
         name for native-client branding. No authentication required.
+
+        For `discord`, `github` and `google` the returned `url` is the
+        same-origin start URL `<site>/oauth/<provider>/?state=iOSApp`, not the
+        provider's authorize URL. Opening it gives the web auth session a
+        cookie on the site's origin; the server then binds a one-time nonce to
+        that session server-side and redirects to the provider with
+        `state=iOSApp.<nonce>`. The OAuth callback only accepts the state that
+        matches the nonce it issued (a bare `state=iOSApp` has no nonce and is
+        rejected). Clients must open the URL exactly as returned and must not
+        add, remove or rewrite `state`.
+
+        The `passkey` URL is the login page with `?state=iOSApp&autopasskey=1`
+        and `local` is the plain login page; open both as returned as well.
       tags:
         - Auth
       security: []
@@ -142,7 +155,13 @@ paths:
                           enum: [local, passkey, discord, github, google]
                         url:
                           type: string
-                          example: https://example.com/oauth/login/
+                          description: >-
+                            URL to open as-is in a web auth session. For
+                            discord, github and google this is the same-origin
+                            start URL `<site>/oauth/<provider>/?state=iOSApp`
+                            (not the provider's authorize URL); do not
+                            rewrite `state`.
+                          example: https://example.com/oauth/github/?state=iOSApp
                   siteName:
                     type: string
                     example: Django Files

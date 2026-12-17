@@ -7,7 +7,7 @@ from decouple import config
 from django.shortcuts import HttpResponseRedirect
 from oauth.models import Google
 from oauth.providers.base import BaseOauth
-from oauth.providers.helpers import is_super_id
+from oauth.providers.helpers import append_oauth_state, is_super_id
 
 provider = "google"
 log = logging.getLogger(f"app.{provider}")
@@ -52,7 +52,7 @@ class GoogleOauth(BaseOauth):
         request.session["oauth_provider"] = provider
         if request.user.is_authenticated:
             request.session["oauth_claim_username"] = request.user.username
-        return HttpResponseRedirect(cls.get_login_url(settings))
+        return HttpResponseRedirect(append_oauth_state(request, cls.get_login_url(settings)))
 
     @classmethod
     def get_token(cls, site_settings, code: str) -> dict:

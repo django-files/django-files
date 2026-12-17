@@ -163,6 +163,12 @@ TUS_EXPIRE_HOURS = config("TUS_EXPIRE_HOURS", 24, int)
 # media volume; the env var is an optional override for both app and tusd.
 TUS_HOOK_SECRET = config("TUS_HOOK_SECRET", "")
 TUS_HOOK_SECRET_FILE = config("TUS_HOOK_SECRET_FILE", "/data/media/db/tus-hook.secret")
+# Shared secret nginx-rtmp embeds in the on_record_done path. The public nginx
+# server 404s /api/hooks/stream-record/; this is the check for anyone who can reach
+# the app port directly. Empty means read RECORD_HOOK_SECRET_FILE, generated
+# by the nginx entrypoint on the shared media volume.
+RECORD_HOOK_SECRET = config("RECORD_HOOK_SECRET", "")
+RECORD_HOOK_SECRET_FILE = config("RECORD_HOOK_SECRET_FILE", "/data/media/db/record-hook.secret")
 # Minimum free space (MB) the media volume must have left over after a
 # declared upload completes, checked in the pre-create hook. quota/max-size
 # bound one user's own usage; this bounds the shared disk itself, which
