@@ -831,25 +831,27 @@ def url_route_view(request, filename):
     ctx["gps_lon"] = gps_lon
     log.debug("ctx: %s", ctx)
     embed_template = "embed/preview_panel.html" if is_panel else "embed/preview.html"
+    return render(request, embed_template, context=_preview_render_ctx(file, ctx))
+
+
+def _preview_render_ctx(file, ctx: dict) -> dict:
+    """Add the per-type preview context (image meta, markdown, code snippet)."""
     if file.mime.startswith("image"):
         log.debug("IMAGE")
-        ctx = {**ctx, **handle_image_meta(file.exif)}
-        return render(request, embed_template, context=ctx)
-    elif file.mime == "text/markdown" or file.name.lower().endswith((".md", ".markdown")):
+        return {**ctx, **handle_image_meta(file.exif)}
+    if file.mime == "text/markdown" or file.name.lower().endswith((".md", ".markdown")):
         log.debug("MARKDOWN")
         md_text = _read_file_text(file)
         ctx["markdown"] = markdown.markdown(md_text, extensions=["extra", "toc"])
         ctx["render"] = "markdown"
-        return render(request, embed_template, context=ctx)
     elif file.mime.startswith("text/") or file.mime in CODE_MIMES:
         log.debug("CODE")
         ctx["render"] = "code"
         if snippet := _build_code_snippet(file):
             ctx["code_snippet"] = snippet
-        return render(request, embed_template, context=ctx)
     else:
         log.debug("UNKNOWN")
-        return render(request, embed_template, context=ctx)
+    return ctx
 
 
 @require_http_methods(["GET"])
