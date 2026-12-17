@@ -20,7 +20,11 @@ _ALLOWED_TAGS = frozenset(
         "blockquote",
         "br",
         "code",
+        "dd",
         "del",
+        "details",
+        "dl",
+        "dt",
         "em",
         "h1",
         "h2",
@@ -37,6 +41,7 @@ _ALLOWED_TAGS = frozenset(
         "pre",
         "s",
         "strong",
+        "summary",
         "sub",
         "sup",
         "table",
@@ -50,17 +55,26 @@ _ALLOWED_TAGS = frozenset(
 )
 _VOID_TAGS = frozenset({"br", "hr", "img"})
 # Tags whose contents are active or not text. Drop the element and its children.
-_DROP_CONTENT = frozenset(
-    {"script", "style", "iframe", "object", "embed", "svg", "math", "link", "meta", "textarea", "title"}
-)
+# Void tags (meta, link, embed) are simply not in the allowlist: putting them
+# here would increment _skip with no end tag to decrement it, blanking the rest
+# of the document.
+_DROP_CONTENT = frozenset({"script", "style", "iframe", "object", "svg", "math", "textarea", "title"})
 _URL_ATTRS = frozenset({"href", "src"})
 _ALLOWED_ATTRS = {
-    "a": frozenset({"href", "title"}),
-    "img": frozenset({"src", "alt", "title"}),
-    "th": frozenset({"align"}),
-    "td": frozenset({"align"}),
+    "a": frozenset({"href", "title", "id"}),
+    "img": frozenset({"src", "alt", "title", "width", "height"}),
+    "li": frozenset({"id"}),
+    "p": frozenset({"align"}),
+    "sup": frozenset({"id"}),
+    "td": frozenset({"align", "style"}),
+    "th": frozenset({"align", "style"}),
 }
 _ID_RE = re.compile(r"^[A-Za-z][\w:.-]{0,127}$")
+_ALIGN_RE = re.compile(r"^(left|center|right|justify)$", re.IGNORECASE)
+_DIM_RE = re.compile(r"^\d{1,4}$")
+# Markdown extra emits table alignment as a style, not an align attribute.
+_TEXT_ALIGN_RE = re.compile(r"^text-align:\s*(left|right|center|justify)\s*;?$", re.IGNORECASE)
+_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 _UNSAFE_SCHEME = re.compile(r"^(javascript|vbscript|data):", re.IGNORECASE)
 
 
@@ -79,15 +93,16 @@ def sanitize_html(raw: str) -> str:
 def _safe_url(value: str) -> bool:
     # Browsers ignore ASCII whitespace inside a scheme, so strip it before the check.
     compact = "".join(value.split())
-    if not compact or _UNSAFE_SCHEME.match(compact):
+    if not compact or any(ord(char) < 32 or ord(char) == 127 for char in compact):
+        return False
+    if compact.startswith("//") or _UNSAFE_SCHEME.match(compact):
         return False
     lower = compact.lower()
     if lower.startswith(("http://", "https://", "mailto:")):
         return True
-    if compact.startswith("#") or (compact.startswith("/") and not compact.startswith("//")):
-        return True
-    # Relative markdown links and images. A colon here is a scheme we didn't allow.
-    return ":" not in compact and "//" not in compact
+    # Relative links may contain a colon (docs/a:b.md, ?q=a:b). A leading scheme
+    # we did not allow above is rejected.
+    return not _SCHEME_RE.match(compact)
 
 
 def _render_attrs(tag: str, attrs) -> str:
@@ -102,6 +117,12 @@ def _render_attrs(tag: str, attrs) -> str:
         if name in _URL_ATTRS and not _safe_url(value):
             continue
         if name == "id" and not _ID_RE.match(value):
+            continue
+        if name == "align" and not _ALIGN_RE.match(value.strip()):
+            continue
+        if name in {"width", "height"} and not _DIM_RE.match(value.strip()):
+            continue
+        if name == "style" and not _TEXT_ALIGN_RE.match(value.strip()):
             continue
         rendered.append(f' {name}="{html.escape(value, quote=True)}"')
     return "".join(rendered)

@@ -12,7 +12,10 @@ from oauth.models import CustomUser
 HOOK = "recordhooksecret"  # nosec  # NOSONAR
 
 
-@override_settings(RECORD_HOOK_SECRET=HOOK, RECORD_HOOK_SECRET_FILE="/nonexistent/record-hook.secret")
+@override_settings(
+    RECORD_HOOK_SECRET=HOOK,
+    RECORD_HOOK_SECRET_FILE="/nonexistent/record-hook.secret",  # nosec B106
+)
 class StreamRecordHookTest(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -35,8 +38,12 @@ class StreamRecordHookTest(TestCase):
             handle.write(b"flv")
         return path
 
-    def test_missing_secret_route_is_not_the_callback(self):
-        response = self.client.get("/api/stream/record/", {"name": "mystream", "path": "/tmp/nope.flv"})
+    def test_hook_is_outside_the_stream_name_namespace(self):
+        hook = reverse("api:stream-record-done", kwargs={"secret": HOOK})
+        detail = reverse("api:stream-detail", kwargs={"name": "record"})
+        self.assertTrue(hook.startswith("/api/hooks/stream-record/"))
+        self.assertNotEqual(hook.split("?")[0], detail)
+        response = self.client.get("/api/hooks/stream-record/")
         self.assertEqual(response.status_code, 404)
 
     def test_wrong_secret_does_not_delete(self):

@@ -33,7 +33,7 @@ chown 1000:1000 /data/media/db/tus-hook.secret
 chmod 600 /data/media/db/tus-hook.secret
 
 # Shared secret for nginx-rtmp's on_record_done callback. Same containment as
-# the tus hook: the public server 404s /api/stream/record/, and the app rejects
+# the tus hook: the public server 404s /api/hooks/stream-record/, and the app rejects
 # a call that does not carry this secret. Alphanumeric so it is safe in the
 # notify URL path and in the sed substitution below.
 record_secret_file="/data/media/db/record-hook.secret"

@@ -97,9 +97,6 @@ from home.util.webhooks import (
     send_webhook,
 )
 from oauth.models import ApiToken, CustomUser, UserInvites
-from oauth.providers.discord import DiscordOauth
-from oauth.providers.github import GithubOauth
-from oauth.providers.google import GoogleOauth
 from oauth.views import post_login, pre_login
 from packaging import version
 from packaging.version import InvalidVersion
@@ -1520,7 +1517,6 @@ def auth_methods(request):
     returns dictionary of configured auth methods, and branding for native client login pages
     """
     site_settings = SiteSettings.objects.settings()
-    state_string = "&state=iOSApp"
     methods = []
     site_url = site_settings.site_url if site_settings.site_url else f"{request.scheme}://{request.get_host()}"
     if site_settings.local_auth:
@@ -1538,12 +1534,15 @@ def auth_methods(request):
                 "url": site_url + reverse("oauth:login") + "?state=iOSApp&autopasskey=1",
             }
         )
+    # Start on our origin so the web auth session gets a cookie before the
+    # provider redirect. A bare state=iOSApp on the callback has no nonce and
+    # was a login-CSRF oracle; /oauth/<provider>/?state=iOSApp issues one.
     if site_settings.discord_client_id:
-        methods.append({"name": "discord", "url": DiscordOauth.get_login_url(site_settings) + state_string})
+        methods.append({"name": "discord", "url": site_url + reverse("oauth:discord") + "?state=iOSApp"})
     if site_settings.github_client_id:
-        methods.append({"name": "github", "url": GithubOauth.get_login_url(site_settings) + state_string})
+        methods.append({"name": "github", "url": site_url + reverse("oauth:github") + "?state=iOSApp"})
     if site_settings.google_client_id:
-        methods.append({"name": "google", "url": GoogleOauth.get_login_url(site_settings) + state_string})
+        methods.append({"name": "google", "url": site_url + reverse("oauth:google") + "?state=iOSApp"})
     return JsonResponse({"authMethods": methods, "siteName": site_settings.site_title})
 
 
@@ -1846,7 +1845,7 @@ def stream_done_view(request):
 @require_http_methods(["GET", "POST"])
 def stream_record_done_view(request, secret: str = ""):
     """
-    View /api/stream/record/<secret>/
+    View /api/hooks/stream-record/<secret>/
     Called by nginx-rtmp's on_record_done when a recording file is finalized.
     nginx records every live session unconditionally (record all;); this
     endpoint decides whether to keep it based on Stream.record.

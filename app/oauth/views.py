@@ -15,7 +15,6 @@ from django.http import HttpResponse, JsonResponse
 from django.shortcuts import HttpResponseRedirect, redirect, render
 from django.urls import reverse
 from django.utils import timezone
-from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from home.tasks import dispatch_webhook_event
@@ -40,6 +39,7 @@ from oauth.providers.helpers import (
     get_login_redirect_url,
     get_next_url,
     get_or_create_user,
+    safe_redirect_target,
 )
 from settings.models import SiteSettings
 from ua_parser import parse
@@ -124,13 +124,11 @@ def oauth_show(request):
     return render(request, "login.html", {"local": site_settings.get_local_auth()})
 
 
-def _safe_redirect_target(request, candidate):
-    """Return candidate if it points at this host, else the home page."""
-    if candidate and url_has_allowed_host_and_scheme(
-        candidate, allowed_hosts={request.get_host()}, require_https=request.is_secure()
-    ):
-        return candidate
-    return reverse("home:index")
+def _remember_native_auth(request):
+    """Native clients open /oauth/<provider>/?state=iOSApp so the session cookie
+    exists before the provider redirect. The nonce is then iOSApp.<nonce>."""
+    if request.GET.get("state") == "iOSApp":
+        request.session["native_auth_state"] = "iOSApp"
 
 
 def _username_taken(username, user):
@@ -146,7 +144,7 @@ def oauth_username(request):
     auto-generated login handle (and display name). Decoupled from display name:
     leaving things as-is keeps the generated username. Safe to revisit later.
     """
-    default_next = _safe_redirect_target(request, request.session.get("login_redirect_url"))
+    default_next = safe_redirect_target(request, request.session.get("login_redirect_url"))
     if request.method == "GET":
         return render(
             request,
@@ -154,7 +152,7 @@ def oauth_username(request):
             {"next": default_next, "username": request.user.username, "first_name": request.user.first_name},
         )
 
-    next_url = _safe_redirect_target(request, request.POST.get("next") or default_next)
+    next_url = safe_redirect_target(request, request.POST.get("next") or default_next)
     request.session.pop("login_redirect_url", None)
     if request.POST.get("skip"):
         return redirect(next_url)
@@ -198,6 +196,7 @@ def oauth_discord(request):
     """
     View  /oauth/discord/
     """
+    _remember_native_auth(request)
     settings = SiteSettings.objects.settings()
     request.session["login_redirect_url"] = get_next_url(request)
     return DiscordOauth.redirect_login(request, settings)
@@ -207,6 +206,7 @@ def oauth_github(request):
     """
     View  /oauth/github/
     """
+    _remember_native_auth(request)
     settings = SiteSettings.objects.settings()
     request.session["login_redirect_url"] = get_next_url(request)
     return GithubOauth.redirect_login(request, settings)
@@ -216,6 +216,7 @@ def oauth_google(request):
     """
     View  /oauth/google/
     """
+    _remember_native_auth(request)
     settings = SiteSettings.objects.settings()
     request.session["login_redirect_url"] = get_next_url(request)
     return GoogleOauth.redirect_login(request, settings)

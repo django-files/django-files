@@ -14,7 +14,9 @@ RECORD_DIR = "/data/media/record"
 # nginx-rtmp names files `{name}{record_suffix}` and record_suffix is
 # `-%y%m%d-%T.flv`. Require that exact suffix so a callback for one stream
 # cannot delete or import another stream's file (`a` must not match `a-victim-...`).
-_STREAM_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# Do not also restrict the stream name: RTMP publish auto-creates streams whose
+# names are not limited to the web create-form charset, and a rejected name
+# would leave the .flv in RECORD_DIR forever.
 _RECORD_SUFFIX = re.compile(r"-\d{6}-\d{2}:\d{2}:\d{2}\.flv$")
 
 
@@ -42,7 +44,7 @@ def record_hook_secret_valid(provided: str) -> bool:
 
 def recording_for_stream(path: str, name: str) -> Optional[str]:
     """Resolved recording path, or None unless it is this stream's own file."""
-    if not name or not _STREAM_NAME.fullmatch(name):
+    if not name or "/" in name or "\\" in name or "\x00" in name:
         return None
     resolved = validate_recording_path(path)
     if not resolved:

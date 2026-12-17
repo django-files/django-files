@@ -24,6 +24,13 @@ class _Session:
         self.modified = True
         return self._data.pop(key, default)
 
+    def __getitem__(self, key):
+        return self._data[key]
+
+    def __setitem__(self, key, value):
+        self.modified = True
+        self._data[key] = value
+
     def __contains__(self, key):
         return key in self._data
 
@@ -63,12 +70,29 @@ class OauthStateTest(TestCase):
         ok_again, _native = consume_oauth_state(_Request(state=issued, session=session))
         self.assertFalse(ok_again)
 
-    def test_native_handoff_does_not_link_an_account(self):
-        session = _Session({"oauth_claim_username": "victim", "oauth_state": "nonce"})
+    def test_bare_ios_state_is_rejected(self):
+        session = _Session({"oauth_claim_username": "victim", "oauth_state": "nonce", "native_auth_state": "iOSApp"})
         ok, native = consume_oauth_state(_Request(state="iOSApp", session=session))
+        self.assertFalse(ok)
+        self.assertFalse(native)
+        self.assertNotIn("oauth_claim_username", session)
+        self.assertNotIn("native_auth_state", session)
+
+    def test_native_nonce_is_accepted_and_clears_the_marker(self):
+        session = _Session({"native_auth_state": "iOSApp"})
+        issued = issue_oauth_state(_Request(session=session))
+        self.assertTrue(issued.startswith("iOSApp."))
+        ok, native = consume_oauth_state(_Request(state=issued, session=session))
         self.assertTrue(ok)
         self.assertTrue(native)
-        self.assertNotIn("oauth_claim_username", session)
+        self.assertNotIn("native_auth_state", session)
+
+    def test_non_ascii_state_is_a_mismatch_not_an_error(self):
+        session = _Session()
+        issue_oauth_state(_Request(session=session))
+        ok, native = consume_oauth_state(_Request(state="café", session=session))
+        self.assertFalse(ok)
+        self.assertFalse(native)
 
 
 class InviteExpiryTest(TestCase):

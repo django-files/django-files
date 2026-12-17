@@ -136,21 +136,33 @@ def append_oauth_state(request, url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
+def _state_matches(left: str, right: str) -> bool:
+    # compare_digest rejects non-ASCII str (it encodes as ASCII). Compare bytes
+    # so a crafted state is a mismatch, not a TypeError that the callback logs.
+    try:
+        return hmac.compare_digest(left.encode(), right.encode())
+    except (AttributeError, UnicodeError):
+        return False
+
+
 def consume_oauth_state(request) -> tuple[bool, bool]:
     """Return (accepted, native_auth). Always consumes the expected nonce.
 
     Browser logins and account-linking must present the nonce issued by
-    redirect_login. `state=iOSApp` is the native client handoff, which opens
-    the provider URL directly and has no session nonce; that path must not
-    attach a provider to an already-logged-in account.
+    redirect_login. Native clients start at /oauth/<provider>/?state=iOSApp so
+    the nonce is in their cookie jar; the callback then sees iOSApp.<nonce>.
+    A bare state=iOSApp is rejected — it has no nonce, so it was a login-CSRF
+    oracle. native_auth_state is cleared here so a later web login is not
+    handed back as a native-scheme redirect.
     """
     state = request.GET.get("state") or ""
     expected = request.session.pop("oauth_state", None)
+    request.session.pop("native_auth_state", None)
     request.session.modified = True
-    if state == "iOSApp" or (expected and hmac.compare_digest(state, f"iOSApp.{expected}")):
+    if expected and _state_matches(state, f"iOSApp.{expected}"):
         request.session.pop("oauth_claim_username", None)
         return True, True
-    if expected and hmac.compare_digest(state, expected):
+    if expected and _state_matches(state, expected):
         return True, False
     request.session.pop("oauth_claim_username", None)
     return False, False
