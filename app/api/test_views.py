@@ -16,7 +16,7 @@ from home.models import Albums, Files, ShortURLs, Stream
 from home.util.auth import create_api_token, hash_token
 from home.util.storage import file_rename
 from home.util.urls import remote_url_error
-from oauth.models import ApiToken, CustomUser
+from oauth.models import ApiToken, CustomUser, UserInvites
 from settings.models import SiteSettings
 
 log = logging.getLogger("app")
@@ -1382,3 +1382,55 @@ class AlbumAttachOwnershipTestCase(TestCase):
         with mock.patch("home.consumers.file_album_websocket"):
             consumer.set_file_albums(user_id=self.other.id, pk=file.id, albums=[self.private_album.id])
         self.assertFalse(file.albums.exists())
+
+
+class InvitePermissionsTestCase(TestCase):
+    """Only superusers may create invites (they can grant superuser and quotas)."""
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.superuser = CustomUser.objects.create_superuser(
+            username="invite-admin", email="invite-admin@test.com", password=TEST_PASSWORD  # nosec  # NOSONAR
+        )
+        cls.user = CustomUser.objects.create_user(username="invite-user", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.user_token = create_api_token(cls.user, name="Test Token")
+
+    def setUp(self):
+        from django.core.cache import cache as _cache
+
+        # invites_view is cache_page'd
+        _cache.clear()
+
+    def post_invite(self, **kwargs):
+        body = json.dumps({"super_user": True, "storage_quota": "0", "max_uses": 1})
+        return self.client.post(reverse("api:invites"), data=body, content_type="application/json", **kwargs)
+
+    def test_regular_user_session_cannot_create_invite(self):
+        self.client.force_login(self.user)
+        self.assertEqual(self.post_invite().status_code, 403)
+        self.assertFalse(UserInvites.objects.exists())
+
+    def test_regular_user_token_cannot_create_invite(self):
+        response = self.post_invite(HTTP_AUTHORIZATION=f"Bearer {self.user_token}")
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(UserInvites.objects.exists())
+
+    def test_anonymous_cannot_create_invite(self):
+        self.assertIn(self.post_invite().status_code, (401, 403))
+        self.assertFalse(UserInvites.objects.exists())
+
+    def test_superuser_can_create_invite(self):
+        self.client.force_login(self.superuser)
+        response = self.post_invite()
+        self.assertEqual(response.status_code, 200)
+        invite = UserInvites.objects.get()
+        self.assertTrue(invite.super_user)
+        self.assertEqual(invite.owner, self.superuser)
+
+    def test_regular_user_cannot_delete_invite(self):
+        invite = UserInvites.objects.create(owner=self.superuser)
+        self.client.force_login(self.user)
+        response = self.client.delete(reverse("api:invite-detail", kwargs={"invite_id": invite.id}))
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(UserInvites.objects.filter(id=invite.id).exists())
