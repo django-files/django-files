@@ -1124,9 +1124,11 @@ class FileRenameTraversalTestCase(TestCase):
                 self.assertEqual(self.file.info, "")
 
     def test_websocket_rejects_path_names(self):
+        consumer = HomeConsumer()
+        consumer.scope = {"user": self.user}
         for name in self.BAD_NAMES:
             with self.subTest(name=name):
-                response = HomeConsumer.set_file_name(HomeConsumer(), user_id=self.user.id, pk=self.file.id, name=name)
+                response = consumer.set_file_name(user_id=self.user.id, pk=self.file.id, name=name)
                 self.assertFalse(response["success"])
                 self._assert_untouched()
 

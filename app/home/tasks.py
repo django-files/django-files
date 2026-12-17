@@ -21,6 +21,7 @@ from django_redis import get_redis_connection
 from home.models import Files, FileStats, Stream, StreamHistory, Webhook
 from home.util.image import thumbnail_processor
 from home.util.quota import process_storage_quotas, regenerate_all_storage_values
+from home.util.stream_access import stream_event
 from home.util.stream_record import delete_recording_file, validate_recording_path
 from home.util.tags import sync_file_tags
 from home.util.tus import delete_tus_files, sweep_expired_tus_files, validate_tus_path
@@ -466,12 +467,15 @@ def delete_album_websocket(data: dict, user_id):
 
 
 def _send_websocket_event(data: dict, group: str, default=None):
+    _send_channel_message({"type": "websocket.send", "text": json.dumps(data, default=default)}, group)
+
+
+def _send_channel_message(event: dict, group: str):
     channel_layer = get_channel_layer()
     if channel_layer is None:
         log.error("channel layer not configured, dropping websocket event for group %s", group)
         return
     try:
-        event = {"type": "websocket.send", "text": json.dumps(data, default=default)}
         async_to_sync(channel_layer.group_send)(group, event)
     except Exception:
         log.exception("websocket group_send failed for group %s", group)
@@ -511,7 +515,12 @@ def stream_status_websocket(stream_name: str, is_live: bool, ended_at: str = Non
         data["ended_at"] = ended_at
     if started_at:
         data["started_at"] = started_at
-    _send_websocket_event(data, "home")
+    stream = Stream.objects.filter(name=stream_name).only("name", "public", "password", "user_id").first()
+    if stream is None:
+        log.warning("stream_status_websocket: stream %s not found, skipping", stream_name)
+        return
+    # the consumer forwards this only to viewers allowed to see the stream
+    _send_channel_message(stream_event(stream, data), "home")
 
 
 @shared_task()

@@ -31,6 +31,7 @@ from home.util.misc import redact_log
 from home.util.nginx import set_hls_cookies
 from home.util.s3 import use_s3
 from home.util.storage import fetch_file, fetch_raw_file
+from home.util.stream_access import remember_password_grant
 from home.util.tags import tag_names
 from oauth.forms import UserForm
 from oauth.models import CustomUser, UserInvites
@@ -158,6 +159,9 @@ def live_view(request, key):
     is_owner = request.user.is_authenticated and (stream.user_id == request.user.id or request.user.is_superuser)
     if gate := _stream_password_gate(request, stream, is_owner):
         return gate
+    if stream.password and not is_owner:
+        # lets this browser's WebSocket join the stream chat (see HomeConsumer)
+        remember_password_grant(request.session, stream)
     chat_user_info = _chat_user_info(request, stream)
     site_url = site_settings_processor(request)["site_settings"]["site_url"]
     context = {
@@ -827,25 +831,27 @@ def url_route_view(request, filename):
     ctx["gps_lon"] = gps_lon
     log.debug("ctx: %s", ctx)
     embed_template = "embed/preview_panel.html" if is_panel else "embed/preview.html"
+    return render(request, embed_template, context=_preview_render_ctx(file, ctx))
+
+
+def _preview_render_ctx(file, ctx: dict) -> dict:
+    """Add the per-type preview context (image meta, markdown, code snippet)."""
     if file.mime.startswith("image"):
         log.debug("IMAGE")
-        ctx = {**ctx, **handle_image_meta(file.exif)}
-        return render(request, embed_template, context=ctx)
-    elif file.mime == "text/markdown" or file.name.lower().endswith((".md", ".markdown")):
+        return {**ctx, **handle_image_meta(file.exif)}
+    if file.mime == "text/markdown" or file.name.lower().endswith((".md", ".markdown")):
         log.debug("MARKDOWN")
         md_text = _read_file_text(file)
         ctx["markdown"] = markdown.markdown(md_text, extensions=["extra", "toc"])
         ctx["render"] = "markdown"
-        return render(request, embed_template, context=ctx)
     elif file.mime.startswith("text/") or file.mime in CODE_MIMES:
         log.debug("CODE")
         ctx["render"] = "code"
         if snippet := _build_code_snippet(file):
             ctx["code_snippet"] = snippet
-        return render(request, embed_template, context=ctx)
     else:
         log.debug("UNKNOWN")
-        return render(request, embed_template, context=ctx)
+    return ctx
 
 
 @require_http_methods(["GET"])

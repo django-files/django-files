@@ -33,6 +33,7 @@ async function wsConnect() {
                 .text('Connected')
             toast.hide()
         }
+        watchLiveStream()
         document.dispatchEvent(new CustomEvent('wsConnected'))
     }
     // socket.onmessage = function (event) {
@@ -65,6 +66,15 @@ async function wsConnect() {
         }
     }
     initListener()
+}
+
+// On a live page, subscribe to the stream's status/metadata events. The
+// server only forwards those for private or password-protected streams to
+// connections that passed the same access checks as the page itself.
+function watchLiveStream() {
+    const name = document.getElementById('stream-status-badge')?.dataset
+        .watchStream
+    if (name) socket.send(JSON.stringify({ method: 'watch-stream', name }))
 }
 
 // File Events

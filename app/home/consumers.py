@@ -5,12 +5,15 @@ import logging
 import time
 from io import BytesIO
 from typing import List, Optional
+from urllib.parse import urlsplit
 
 from asgiref.sync import async_to_sync, sync_to_async
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
+from django.conf import settings
 from django.db.models import Q
 from django.forms.models import model_to_dict
+from django.utils.crypto import constant_time_compare
 from django_redis import get_redis_connection
 from home.models import Albums, Files, FileTag, Stream, Tag
 from home.tasks import (
@@ -23,8 +26,10 @@ from home.tasks import (
     stream_tag_websocket,
     version_check,
 )
+from home.util import stream_access
 from home.util.auth import hash_token
-from home.util.file import process_file
+from home.util.client_ip import trusted_client_ip
+from home.util.file import process_file, upload_options
 from home.util.misc import redact_log
 from home.util.storage import file_name_error, file_rename
 from home.util.tags import add_entity_tag, clean_tag_names, remove_entity_tag
@@ -43,7 +48,16 @@ _ERR_ALBUM_NOT_FOUND = "Album not found."
 _ERR_FILE_NOT_FOUND = "File not found."
 _ERR_FILE_OWNED_BY_OTHER = "File owned by another user."
 _ERR_NO_TAG_SPECIFIED = "No tag specified."
+_ERR_AUTH_REQUIRED = "Authentication Required!"
+_ERR_PERMISSION_DENIED = "Permission Denied."
+_ERR_CHAT_UNAVAILABLE = "Chat is not available."
+_ERR_RATE_LIMITED = "Slow down. Too many messages."
 _WS_SEND = "websocket.send"
+
+# Anonymous chat actions allowed per client IP per window (on top of the
+# per-viewer message limit); override with settings.WS_ANON_CHAT_RATE_LIMIT.
+_ANON_CHAT_RATE_LIMIT = 300
+_ANON_CHAT_RATE_WINDOW = 60
 
 # Explicit allowlist of methods callable via WebSocket.
 # Any name not in this set is rejected before getattr is called.
@@ -91,13 +105,79 @@ _ALLOWED_METHODS = frozenset(
         "bulk_edit_album_tags",
         "bulk_edit_stream_tags",
         "check_for_update",
+        "watch_stream",
     }
 )
+
+# Methods a connection without an authenticated, active user may call: stream
+# viewing and live chat (each applies the stream's own access rules) and the
+# token handshake used by native clients.
+_ANONYMOUS_METHODS = frozenset(
+    {
+        "authorize",
+        "watch_stream",
+        "join_stream_chat",
+        "leave_stream_chat",
+        "send_chat_message",
+        "set_chat_name",
+    }
+)
+_SUPERUSER_METHODS = frozenset({"check_for_update"})
+
+
+def _origin_netloc(value: str) -> str:
+    """Normalize a URL or bare host[:port] to lowercase host[:port], dropping default ports."""
+    value = (value or "").strip()
+    if not value:
+        return ""
+    try:
+        parsed = urlsplit(value if "//" in value else f"//{value}")
+        host, port = parsed.hostname or "", parsed.port
+    except ValueError:
+        return ""
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{host}:{port}" if host and port and port not in (80, 443) else host
+
+
+def _netloc_matches(allowed: str, origin: str) -> bool:
+    if allowed.startswith("*."):
+        return origin.endswith(allowed[1:])
+    return allowed == origin
+
+
+def origin_allowed(headers: dict, extra_origins=()) -> bool:
+    """
+    Cross-site WebSocket check. Browsers always send Origin; native clients
+    usually omit it, so a missing Origin is allowed (they authenticate with an
+    API token, not ambient cookies). A present Origin must match the handshake
+    Host (or X-Forwarded-Host when USE_X_FORWARDED_HOST), SITE_URL,
+    CSRF_TRUSTED_ORIGINS, or ``extra_origins``.
+    """
+    raw = headers.get(b"origin")
+    if raw is None:
+        return True
+    origin = _origin_netloc(raw.decode("latin-1"))
+    if not origin:
+        return False
+    candidates = [headers.get(b"host", b"").decode("latin-1")]
+    if getattr(settings, "USE_X_FORWARDED_HOST", False):
+        candidates.append(headers.get(b"x-forwarded-host", b"").decode("latin-1").split(",")[0])
+    candidates.append(getattr(settings, "SITE_URL", None) or "")
+    candidates.extend(getattr(settings, "CSRF_TRUSTED_ORIGINS", []))
+    candidates.extend(extra_origins)
+    return any(_netloc_matches(allowed, origin) for allowed in map(_origin_netloc, candidates) if allowed)
 
 
 class HomeConsumer(AsyncWebsocketConsumer):
     _stream_chat_group = None
+    _watch_group = None
     _accepted = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # stream name -> password grant proven on this connection
+        self._chat_grants = {}
 
     async def websocket_connect(self, event):
         log.debug("websocket_connect")
@@ -107,6 +187,10 @@ class HomeConsumer(AsyncWebsocketConsumer):
             # connection; calling accept() again raises a RuntimeError from
             # the ASGI protocol's state machine, so bail out instead.
             log.warning("websocket_connect: duplicate connect event, ignoring")
+            return
+        if not await self._origin_ok():
+            log.warning("websocket_connect: rejected cross-origin handshake from %s", self.scope.get("client"))
+            await self.close()
             return
         await self.channel_layer.group_add("home", self.channel_name)
         user = self.scope["user"]
@@ -118,12 +202,10 @@ class HomeConsumer(AsyncWebsocketConsumer):
             raw_token = headers.get(b"authorization", b"").decode()
             token = raw_token.removeprefix("Bearer ").strip()
             if token:
-                api_token_obj = await database_sync_to_async(
-                    lambda: ApiToken.objects.select_related("user").filter(token_hash=hash_token(token)).first()
-                )()
-                if api_token_obj and api_token_obj.is_valid():
-                    self.scope["user"] = api_token_obj.user
-                    user = api_token_obj.user
+                token_user = await database_sync_to_async(self._token_user)(token)
+                if token_user is not None:
+                    self.scope["user"] = token_user
+                    user = token_user
         if hasattr(user, "id") and user.id:
             await self.channel_layer.group_add(f"user-{user.id}", self.channel_name)
         session = self.scope.get("session")
@@ -132,10 +214,29 @@ class HomeConsumer(AsyncWebsocketConsumer):
         self._accepted = True
         await self.accept()
 
+    async def _origin_ok(self) -> bool:
+        headers = dict(self.scope.get("headers", []))
+        if origin_allowed(headers):
+            return True
+        site_settings = await database_sync_to_async(SiteSettings.objects.settings)()
+        return origin_allowed(headers, [site_settings.site_url or ""])
+
+    @staticmethod
+    def _token_user(token: Optional[str]):
+        """Return the active user owning a valid API token, else None."""
+        if not token:
+            return None
+        api_token_obj = ApiToken.objects.select_related("user").filter(token_hash=hash_token(token)).first()
+        if not api_token_obj or not api_token_obj.is_valid() or not api_token_obj.user.is_active:
+            return None
+        return api_token_obj.user
+
     async def websocket_disconnect(self, event):
         log.debug("websocket_disconnect")
         if self._stream_chat_group:
             await self._leave_chat_group(hard=False)
+        if self._watch_group:
+            await self._unwatch()
         await self.channel_layer.group_discard("home", self.channel_name)
         user = self.scope["user"]
         if hasattr(user, "id") and user.id:
@@ -153,6 +254,40 @@ class HomeConsumer(AsyncWebsocketConsumer):
             await self.send(text_data=event["text"])
         except Exception:
             log.debug("websocket_send: connection already closed, dropping message")
+
+    async def stream_event(self, event):
+        """Stream metadata broadcast on ``home``; forwarded only to viewers allowed to see the stream."""
+        if self._may_see_stream_event(event):
+            await self.websocket_send(event)
+
+    def _may_see_stream_event(self, event) -> bool:
+        visibility = event.get("visibility")
+        if visibility == stream_access.VISIBILITY_PUBLIC:
+            return True
+        if self._watch_group == stream_access.watch_group(event.get("name")):
+            return True
+        user = self._authed_user()
+        if user is None:
+            return False
+        if user.id == event.get("owner_id") or user.is_superuser:
+            return True
+        return visibility == stream_access.VISIBILITY_MEMBERS
+
+    async def chat_revalidate(self, event):
+        """Re-check stream access after its privacy or password changed; drop viewers who no longer qualify."""
+        name = event.get("name")
+        if self._watch_group != stream_access.watch_group(name):
+            return
+        stream = await self._fetch_stream(name)
+        if stream and await self._stream_access_allowed(stream):
+            return
+        log.debug("chat_revalidate: removing %s from stream %s", self.channel_name, name)
+        await self._unwatch()
+        if self._stream_chat_group == f"stream-chat-{name}":
+            await self._leave_chat_group(hard=True)
+        # chat.js and the iOS client hide the chat when live_chat is off
+        data = {"event": "chat-settings", "name": name, "live_chat": False, "anonymous_chat": False}
+        await self.websocket_send({"text": json.dumps(data)})
 
     async def websocket_receive(self, event):
         log.debug("websocket_receive")
@@ -183,19 +318,23 @@ class HomeConsumer(AsyncWebsocketConsumer):
             await self.send(text_data=json.dumps(data))
 
     async def process_message(self, request: dict) -> Optional[dict]:
-        # require authenticated user
-        if not self.scope["user"]:
-            return self._error("Authentication Required!")
-
         # Validate method against allowlist before calling getattr
-        method_name = request.get("method", "").replace("-", "_")
+        method_name = str(request.get("method", "")).replace("-", "_")
         if method_name not in _ALLOWED_METHODS:
             return self._error("No Method Provided!")
+
+        # Only an authenticated, active user may call anything beyond viewing
+        # and chat; AnonymousUser is always truthy, so test is_authenticated.
+        user = self._authed_user()
+        if user is None and method_name not in _ANONYMOUS_METHODS:
+            return self._error(_ERR_AUTH_REQUIRED)
+        if method_name in _SUPERUSER_METHODS and not (user and user.is_superuser):
+            return self._error(_ERR_PERMISSION_DENIED)
 
         # Merge client params, then overwrite user_id with the server-side value
         # so the client cannot impersonate another user.
         data = {k: v for k, v in request.items() if k != "method"}
-        data["user_id"] = self.scope["user"].id
+        data["user_id"] = user.id if user else None
 
         log.debug("process_message: user_id: %s", data["user_id"])
         log.debug(redact_log(data))
@@ -207,6 +346,41 @@ class HomeConsumer(AsyncWebsocketConsumer):
             response = await database_sync_to_async(method)(**data)
         log.debug(response)
         return response
+
+    # -------------------------------------------------------------------------
+    # Caller identity / permissions (always read from the connection scope)
+    # -------------------------------------------------------------------------
+
+    def _authed_user(self):
+        """The connection's user if authenticated and active, else None."""
+        user = (getattr(self, "scope", None) or {}).get("user")
+        if getattr(user, "is_authenticated", False) and getattr(user, "is_active", False):
+            return user
+        return None
+
+    def _may_modify(self, owner_id, allow_superuser: bool = True) -> bool:
+        """True if the connection's user owns the object (or is a superuser, when allowed)."""
+        user = self._authed_user()
+        if user is None:
+            return False
+        if owner_id is not None and owner_id == user.id:
+            return True
+        return allow_superuser and user.is_superuser
+
+    def _owned_rows(self, model, pks):
+        """Rows from pks the caller may modify: all for superusers, own rows otherwise, none if anonymous."""
+        qs = model.objects.filter(pk__in=pks or [])
+        user = self._authed_user()
+        if user is None:
+            return qs.none()
+        if not user.is_superuser:
+            qs = qs.filter(user_id=user.id)
+        return qs
+
+    def _own_albums(self):
+        """Albums owned by the caller (none if anonymous)."""
+        user = self._authed_user()
+        return Albums.objects.filter(user_id=user.id) if user else Albums.objects.none()
 
     @staticmethod
     def _error(message, **kwargs) -> dict:
@@ -234,14 +408,15 @@ class HomeConsumer(AsyncWebsocketConsumer):
 
     def authorize(self, *, authorization: str = None, **kwargs):
         log.debug("authorize")
-        api_token_obj = (
-            ApiToken.objects.select_related("user").filter(token_hash=hash_token(authorization)).first()
-            if authorization
-            else None
-        )
-        if not api_token_obj or not api_token_obj.is_valid():
+        user = self._token_user(authorization)
+        if user is None:
             return self._error("Invalid Authorization.")
-        user = api_token_obj.user
+        previous = self._authed_user()
+        if previous is not None and previous.id != user.id:
+            # switching identity: stop receiving the previous user's events
+            async_to_sync(self.channel_layer.group_discard)(f"user-{previous.id}", self.channel_name)
+            if self._stream_chat_group:
+                async_to_sync(self._leave_chat_group)(hard=False)
         self.scope["user"] = user
         async_to_sync(self.channel_layer.group_add)(f"user-{user.id}", self.channel_name)
         return {"username": user.username, "first_name": user.first_name}
@@ -250,6 +425,9 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("paste_text user_id: %s", user_id)
         log.debug("text_data: %s", text_data)
         log.debug("kwargs: %s", kwargs)
+        user = self._authed_user()
+        if user is None:
+            return self._error(_ERR_AUTH_REQUIRED, **kwargs)
         if not text_data:
             return self._error("Text Data is Required.", **kwargs)
         name = kwargs.pop("name", None)
@@ -259,7 +437,8 @@ class HomeConsumer(AsyncWebsocketConsumer):
         else:
             name = "text.txt"
         f = BytesIO(bytes(text_data, "utf-8"))
-        file = process_file(name, f, user_id, **kwargs)
+        # only upload options may reach process_file, which passes leftovers to Files(**kwargs)
+        file = process_file(name, f, user.id, **upload_options(kwargs))
         log.debug("file.name: %s", file.name)
 
     def delete_files(self, *, user_id: int = None, pks: List[List[int]] = None, **kwargs) -> Optional[dict]:
@@ -270,7 +449,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         """
         log.debug("delete_files user_id: %s pks: %s", user_id, pks)
         pks = pks[0]
-        files = Files.objects.filter(**filter_kwargs(pks, user_id))
+        files = self._owned_rows(Files, pks)
         if len(files) > 0:
             files.delete()
         else:
@@ -283,7 +462,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         :return: Dictionary - With Key: 'success': bool
         """
         log.debug("delete_albums user_id: %s pks: %s", user_id, pks)
-        albums = Albums.objects.filter(**filter_kwargs(pks, user_id))
+        albums = self._owned_rows(Albums, pks)
         if len(albums) > 0:
             albums.delete()
         else:
@@ -291,7 +470,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
 
     def private_albums(self, *, user_id: int = None, pks: List[int] = None, private: bool, **kwargs) -> None:
         log.debug("private_albums: user_id=%s pks=%s private=%s", user_id, pks, private)
-        albums = list(Albums.objects.filter(**filter_kwargs(pks, user_id)))
+        albums = list(self._owned_rows(Albums, pks))
         if not albums:
             return self._error("Album(s) not found.", **kwargs)
         for a in albums:
@@ -302,7 +481,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         self, *, user_id: int = None, pks: List[int] = None, public_uploads: bool, **kwargs
     ) -> None:
         log.debug("public_uploads_albums: user_id=%s pks=%s public_uploads=%s", user_id, pks, public_uploads)
-        albums = list(Albums.objects.filter(**filter_kwargs(pks, user_id)))
+        albums = list(self._owned_rows(Albums, pks))
         if not albums:
             return self._error("Album(s) not found.", **kwargs)
         for a in albums:
@@ -319,10 +498,8 @@ class HomeConsumer(AsyncWebsocketConsumer):
         album = Albums.objects.filter(pk=pk).first()
         if not album:
             return self._error(_ERR_ALBUM_NOT_FOUND, **kwargs)
-        if user_id and album.user_id != user_id:
-            requester = self.scope["user"]
-            if not getattr(requester, "is_superuser", False):
-                return self._error("Album owned by another user.", **kwargs)
+        if not self._may_modify(album.user_id):
+            return self._error("Album owned by another user.", **kwargs)
         album.password = password or ""
         album.save(update_fields=["password"])  # triggers post_save signal → album-update WS broadcast
 
@@ -334,7 +511,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         """
         log.debug("toggle_private_file user_id: %s pk: %s", user_id, pk)
         if file := Files.objects.filter(pk=pk):
-            if user_id and file[0].user.id != user_id:
+            if not self._may_modify(file[0].user_id, allow_superuser=False):
                 return self._error(_ERR_FILE_OWNED_BY_OTHER, **kwargs)
             file[0].private = not file[0].private
             file[0].save(update_fields=["private"])
@@ -352,7 +529,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         :return: Dictionary - With Key: 'success': bool
         """
         log.debug("private_files user_id: %s pks: %s", user_id, pks)
-        files = list(Files.objects.filter(**filter_kwargs(pks, user_id)))
+        files = list(self._owned_rows(Files, pks))
         if not files:
             return self._error("File(s) not found.", **kwargs)
         for f in files:
@@ -378,7 +555,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("kwargs: %s", kwargs)
         if expr and not parse(expr):
             return self._error(f"Invalid Expire: {expr}", **kwargs)
-        files = list(Files.objects.filter(**filter_kwargs(pks, user_id)))
+        files = list(self._owned_rows(Files, pks))
         if not files:
             return self._error("File(s) not found.", **kwargs)
         for f in files:
@@ -400,7 +577,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         """
         log.debug("set_password_file user_id: %s pk: %s", user_id, pk)
         if file := Files.objects.filter(pk=pk):
-            if user_id and file[0].user.id != user_id:
+            if not self._may_modify(file[0].user_id, allow_superuser=False):
                 return self._error(_ERR_FILE_OWNED_BY_OTHER, **kwargs)
             file[0].password = password or ""
             file[0].save(update_fields=["password"])
@@ -422,12 +599,11 @@ class HomeConsumer(AsyncWebsocketConsumer):
             return self._error("No filename provided.", **kwargs)
         if error := file_name_error(name):
             return self._error(error, **kwargs)
-        if len(Files.objects.filter(name=name)) != 0:
-            return self._error("Filename already taken!", **kwargs)
-        if file := Files.objects.filter(pk=pk):
-            file = file[0]
-            if user_id and file.user.id != user_id:
+        if file := Files.objects.filter(pk=pk).first():
+            if not self._may_modify(file.user_id, allow_superuser=False):
                 return self._error(_ERR_FILE_OWNED_BY_OTHER, **kwargs)
+            if Files.objects.filter(name=name).exists():
+                return self._error("Filename already taken!", **kwargs)
             old_name = file.name
             if file := file_rename(file, name):
                 response = model_to_dict(file, exclude=["file", "thumb", "albums"])
@@ -454,7 +630,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("set_file_description user_id: %s pk: %s", user_id, pk)
         if description is None:
             return self._error("No description provided.", **kwargs)
-        file, err = self._check_file_permission(pk, user_id, **kwargs)
+        file, err = self._check_file_permission(pk, **kwargs)
         if err:
             return err
         file.info = description.strip()[:255]
@@ -467,7 +643,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
 
     def delete_streams(self, *, user_id: int = None, pks: List[int] = None, **kwargs) -> Optional[dict]:
         log.debug("delete_streams: user_id=%s pks=%s", user_id, pks)
-        streams = Stream.objects.filter(**filter_kwargs(pks, user_id))
+        streams = self._owned_rows(Stream, pks)
         if len(streams) > 0:
             streams.delete()
         else:
@@ -475,12 +651,15 @@ class HomeConsumer(AsyncWebsocketConsumer):
 
     def private_streams(self, *, user_id: int = None, pks: List[int] = None, public: bool, **kwargs) -> Optional[dict]:
         log.debug("private_streams: user_id=%s pks=%s public=%s", user_id, pks, public)
-        streams = list(Stream.objects.filter(**filter_kwargs(pks, user_id)))
+        streams = list(self._owned_rows(Stream, pks))
         if not streams:
             return self._error("Stream(s) not found.", **kwargs)
         for s in streams:
             s.public = public
         Stream.objects.bulk_update(streams, ["public"])
+        if not public:
+            for s in streams:
+                stream_access.notify_stream_access_changed(s.name)
         data = {
             "event": "toggle-public-stream",
             "objects": [{"name": s.name, "public": s.public} for s in streams],
@@ -501,13 +680,13 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(stream, user_id, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
+        err = self._check_stream_owner_permission(stream, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
         if err:
             return err
         stream.title = title
         await database_sync_to_async(stream.save)()
         data = {"event": "set-stream-title", "name": name, "title": title}
-        await self.channel_layer.group_send("home", {"type": _WS_SEND, "text": json.dumps(data)})
+        await self._broadcast_stream_event(stream, data)
 
     async def set_stream_description(
         self, *, user_id: int = None, name: str = None, description: str = None, **kwargs
@@ -520,13 +699,13 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(stream, user_id, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
+        err = self._check_stream_owner_permission(stream, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
         if err:
             return err
         stream.description = description
         await database_sync_to_async(stream.save)()
         data = {"event": "set-stream-description", "name": name, "description": description}
-        await self.channel_layer.group_send("home", {"type": _WS_SEND, "text": json.dumps(data)})
+        await self._broadcast_stream_event(stream, data)
 
     async def set_stream_password(self, *, user_id: int = None, name: str = None, password: str = None, **kwargs):
         # The plaintext password is broadcast only to the owner's own user group, not the
@@ -537,15 +716,21 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(stream, user_id, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
+        err = self._check_stream_owner_permission(stream, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
         if err:
             return err
+        password_changed = stream.password != (password or "")
         stream.password = password or ""
         await database_sync_to_async(stream.save)(update_fields=["password"])
         has_password = bool(stream.password)
-        # Public broadcast: just the boolean — anyone listening on `home` learns the flag flipped.
+        # Viewer broadcast: just the boolean, and only to viewers allowed to see the stream.
         public_data = {"event": "set-stream-password", "name": name, "has_password": has_password}
-        await self.channel_layer.group_send("home", {"type": _WS_SEND, "text": json.dumps(public_data)})
+        await self._broadcast_stream_event(stream, public_data)
+        if password_changed:
+            # earlier password grants no longer match; drop viewers relying on them
+            await self.channel_layer.group_send(
+                stream_access.watch_group(name), {"type": stream_access.REVALIDATE_EVENT_TYPE, "name": name}
+            )
         # Owner-scoped echo with the value so the owner's other tabs can refresh their UI
         # without re-fetching the stream row.
         if user_id:
@@ -559,13 +744,13 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(stream, user_id, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
+        err = self._check_stream_owner_permission(stream, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
         if err:
             return err
         stream.record = bool(record)
         await database_sync_to_async(stream.save)(update_fields=["record"])
         data = {"event": "set-stream-record", "name": name, "record": stream.record}
-        await self.channel_layer.group_send("home", {"type": _WS_SEND, "text": json.dumps(data)})
+        await self._broadcast_stream_event(stream, data)
 
     async def set_stream_recording_retention(
         self,
@@ -588,7 +773,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(stream, user_id, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
+        err = self._check_stream_owner_permission(stream, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
         if err:
             return err
         stream.recording_retention_days = retention_days
@@ -602,7 +787,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
             "recording_retention_days": stream.recording_retention_days,
             "recording_retention_count": stream.recording_retention_count,
         }
-        await self.channel_layer.group_send("home", {"type": _WS_SEND, "text": json.dumps(data)})
+        await self._broadcast_stream_event(stream, data)
 
     # -------------------------------------------------------------------------
     # Chat identity helpers (no I/O — safe to call in async context)
@@ -656,13 +841,13 @@ class HomeConsumer(AsyncWebsocketConsumer):
     # Chat — join / leave
     # -------------------------------------------------------------------------
 
-    async def join_stream_chat(self, *, user_id: int = None, name: str = None, **kwargs):
+    async def join_stream_chat(self, *, user_id: int = None, name: str = None, password: str = None, **kwargs):
         log.debug("join_stream_chat: user_id=%s, name=%s", user_id, name)
-        if not name:
-            return self._error(_ERR_NO_STREAM_NAME, **kwargs)
-        stream = await self._fetch_stream(name)
-        if not stream or not stream.live_chat:
-            return self._error("Chat is not available.", **kwargs)
+        stream, err = await self._gated_chat_stream(name, password, **kwargs)
+        if err:
+            return err
+        if not stream.live_chat:
+            return self._error(_ERR_CHAT_UNAVAILABLE, **kwargs)
         identity = self._get_chat_identity()
         if identity is None:
             if self._stream_chat_group:
@@ -688,6 +873,16 @@ class HomeConsumer(AsyncWebsocketConsumer):
                 await self._leave_chat_group()
             return {"event": "chat-banned", "name": name}
 
+        await self._enter_chat_group(name, reconnecting, stale, viewer_data_dict)
+        return {
+            "event": "chat-history",
+            "name": name,
+            "messages": recent,
+            "viewers": viewers,
+            "viewer_id": identity["viewer_key"],
+        }
+
+    async def _enter_chat_group(self, name: str, reconnecting: bool, stale: list, viewer_data_dict: dict):
         if self._stream_chat_group:
             if reconnecting:
                 old_group = self._stream_chat_group
@@ -696,18 +891,17 @@ class HomeConsumer(AsyncWebsocketConsumer):
             else:
                 await self._leave_chat_group()
 
-        if stale:
-            chat_group = f"stream-chat-{name}"
-            for stale_viewer_id in stale:
-                await self.channel_layer.group_send(
-                    chat_group,
-                    {
-                        "type": _WS_SEND,
-                        "text": json.dumps({"event": "chat-viewer-left", "name": name, "viewer_id": stale_viewer_id}),
-                    },
-                )
+        chat_group = f"stream-chat-{name}"
+        for stale_viewer_id in stale:
+            await self.channel_layer.group_send(
+                chat_group,
+                {
+                    "type": _WS_SEND,
+                    "text": json.dumps({"event": "chat-viewer-left", "name": name, "viewer_id": stale_viewer_id}),
+                },
+            )
 
-        self._stream_chat_group = f"stream-chat-{name}"
+        self._stream_chat_group = chat_group
         await self.channel_layer.group_add(self._stream_chat_group, self.channel_name)
 
         if not reconnecting:
@@ -719,29 +913,116 @@ class HomeConsumer(AsyncWebsocketConsumer):
                 },
             )
 
-        return {
-            "event": "chat-history",
-            "name": name,
-            "messages": recent,
-            "viewers": viewers,
-            "viewer_id": identity["viewer_key"],
-        }
+    async def watch_stream(self, *, name: str = None, password: str = None, **kwargs):
+        """
+        Subscribe to metadata/status events for a stream the viewer may see
+        (sent by the live page). Silent: never reveals whether the stream exists.
+        """
+        log.debug("watch_stream: name=%s", name)
+        if name and not await self._anon_rate_limited():
+            await self._enter_stream(name, password)
 
-    async def set_stream_live_chat(self, *, user_id: int = None, name: str = None, enabled: bool = None, **kwargs):
-        return await self._set_stream_chat_flag("live_chat", name, user_id, enabled, **kwargs)
+    # -------------------------------------------------------------------------
+    # Stream access gate (mirrors live_view / stream_hls_token_view)
+    # -------------------------------------------------------------------------
 
-    async def set_stream_anonymous_chat(
-        self, *, user_id: int = None, name: str = None, enabled: bool = None, **kwargs
-    ):
-        return await self._set_stream_chat_flag("anonymous_chat", name, user_id, enabled, **kwargs)
+    async def _gated_chat_stream(self, name: Optional[str], password: Optional[str] = None, **kwargs):
+        """Shared entry for chat methods. Returns (stream, error_dict); exactly one is non-None."""
+        if not name:
+            return None, self._error(_ERR_NO_STREAM_NAME, **kwargs)
+        if await self._anon_rate_limited():
+            return None, self._error(_ERR_RATE_LIMITED, **kwargs)
+        stream = await self._enter_stream(name, password)
+        if stream is None:
+            # same answer for missing and forbidden streams
+            return None, self._error(_ERR_CHAT_UNAVAILABLE, **kwargs)
+        return stream, None
 
-    async def _set_stream_chat_flag(self, field: str, name, user_id, enabled, **kwargs):
+    async def _enter_stream(self, name: str, password: Optional[str] = None):
+        """Fetch the stream and apply the access gate; on success watch it and return it, else None."""
+        stream = await self._fetch_stream(name)
+        if stream is None or not await self._stream_access_allowed(stream, password):
+            return None
+        await self._watch(name)
+        return stream
+
+    async def _stream_access_allowed(self, stream, password: Optional[str] = None) -> bool:
+        user = self._authed_user()
+        if user is not None and (user.id == stream.user_id or user.is_superuser):
+            return True
+        if not stream.public and user is None:
+            return False
+        if not stream.password:
+            return True
+        return await self._has_password_grant(stream, password)
+
+    async def _has_password_grant(self, stream, password: Optional[str]) -> bool:
+        """Proof of the current password: cached on this connection, given explicitly, or granted by the live page."""
+        token = stream_access.password_grant(stream)
+        cached = self._chat_grants.get(stream.name)
+        if cached and constant_time_compare(cached, token):
+            return True
+        if not stream_access.password_matches(stream, password):
+            session = self.scope.get("session")
+            session_key = getattr(session, "session_key", None) if session is not None else None
+            if not await database_sync_to_async(stream_access.session_grant_matches)(session_key, stream):
+                return False
+        self._chat_grants[stream.name] = token
+        return True
+
+    async def _watch(self, name: str) -> None:
+        group = stream_access.watch_group(name)
+        if self._watch_group == group:
+            return
+        if self._watch_group:
+            await self._unwatch()
+        self._watch_group = group
+        await self.channel_layer.group_add(group, self.channel_name)
+
+    async def _unwatch(self) -> None:
+        group = self._watch_group
+        self._watch_group = None
+        if group:
+            await self.channel_layer.group_discard(group, self.channel_name)
+
+    async def _anon_rate_limited(self) -> bool:
+        """Per-client-IP limit on anonymous chat actions (sessions are free to mint)."""
+        if self._authed_user() is not None:
+            return False
+        return await sync_to_async(self._redis_ip_rate_hit)(self._client_ip())
+
+    def _client_ip(self) -> str:
+        client = self.scope.get("client") or (None, None)
+        headers = dict(self.scope.get("headers", []))
+        forwarded_for = headers.get(b"x-forwarded-for", b"").decode("latin-1")
+        return trusted_client_ip(client[0] or "unknown", forwarded_for)
+
+    @staticmethod
+    def _redis_ip_rate_hit(ip: str) -> bool:
+        limit = getattr(settings, "WS_ANON_CHAT_RATE_LIMIT", _ANON_CHAT_RATE_LIMIT)
+        redis = get_redis_connection("default")
+        key = f"ws:anon_chat_rate:{ip}"
+        pipe = redis.pipeline()
+        pipe.set(key, 0, nx=True, ex=_ANON_CHAT_RATE_WINDOW)
+        pipe.incr(key)
+        _, count = pipe.execute()
+        return count > limit
+
+    # ownership comes from the connection scope (_check_stream_owner_permission),
+    # so the dispatcher's user_id is left in **kwargs
+    async def set_stream_live_chat(self, *, name: str = None, enabled: bool = None, **kwargs):
+        return await self._set_stream_chat_flag("live_chat", name, enabled, **kwargs)
+
+    async def set_stream_anonymous_chat(self, *, name: str = None, enabled: bool = None, **kwargs):
+        return await self._set_stream_chat_flag("anonymous_chat", name, enabled, **kwargs)
+
+    async def _set_stream_chat_flag(self, field: str, name, enabled, **kwargs):
         if not name:
             return self._error(_ERR_NO_STREAM_NAME, **kwargs)
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(stream, user_id, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
+        err = self._check_stream_owner_permission(stream, _ERR_STREAM_OWNED_BY_OTHER, **kwargs)
         if err:
             return err
         setattr(stream, field, bool(enabled))
@@ -752,7 +1033,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
             "live_chat": stream.live_chat,
             "anonymous_chat": stream.anonymous_chat,
         }
-        await self.channel_layer.group_send("home", {"type": _WS_SEND, "text": json.dumps(data)})
+        await self._broadcast_stream_event(stream, data)
 
     async def leave_stream_chat(self, **kwargs):
         log.debug("leave_stream_chat")
@@ -785,15 +1066,14 @@ class HomeConsumer(AsyncWebsocketConsumer):
 
     async def send_chat_message(self, *, user_id: int = None, name: str = None, message: str = None, **kwargs):
         log.debug("send_chat_message: user_id=%s, name=%s", user_id, name)
-        if not name:
-            return self._error(_ERR_NO_STREAM_NAME, **kwargs)
         if not message or not message.strip():
             return self._error("Empty message.", **kwargs)
         message = message.strip()[:500]
 
-        stream = await self._fetch_stream(name)
-        if not stream:
-            return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
+        # re-checked per message: privacy or password may have changed since join
+        stream, err = await self._gated_chat_stream(name, **kwargs)
+        if err:
+            return err
         if not stream.live_chat:
             return self._error("Chat is not enabled for this stream.", **kwargs)
 
@@ -816,7 +1096,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         # Rate limit, ban check, and history push in one sync call
         error = await sync_to_async(self._redis_send_message)(name, identity, msg_data)
         if error == "rate_limited":
-            return self._error("Slow down. Too many messages.", **kwargs)
+            return self._error(_ERR_RATE_LIMITED, **kwargs)
         if error == "banned":
             return self._error("You are banned from this chat.", **kwargs)
 
@@ -833,8 +1113,9 @@ class HomeConsumer(AsyncWebsocketConsumer):
 
     async def set_chat_name(self, *, user_id: int = None, name: str = None, custom_name: str = None, **kwargs):
         log.debug("set_chat_name: user_id=%s, name=%s, custom_name=%s", user_id, name, custom_name)
-        if not name:
-            return self._error(_ERR_NO_STREAM_NAME, **kwargs)
+        _, err = await self._gated_chat_stream(name, **kwargs)
+        if err:
+            return err
         identity = self._get_chat_identity()
         if identity is None:
             return self._error(_ERR_SESSION_NOT_READY, **kwargs)
@@ -899,9 +1180,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(
-            stream, user_id, "Only the stream owner can ban users.", **kwargs
-        )
+        err = self._check_stream_owner_permission(stream, "Only the stream owner can ban users.", **kwargs)
         if err:
             return err
 
@@ -936,9 +1215,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         stream = await self._fetch_stream(name)
         if not stream:
             return self._error(_ERR_STREAM_NOT_FOUND, **kwargs)
-        err = await self._check_stream_owner_permission(
-            stream, user_id, "Only the stream owner can clean up messages.", **kwargs
-        )
+        err = self._check_stream_owner_permission(stream, "Only the stream owner can clean up messages.", **kwargs)
         if err:
             return err
 
@@ -972,17 +1249,15 @@ class HomeConsumer(AsyncWebsocketConsumer):
         """Fetch a Stream by name, or return None."""
         return await Stream.objects.filter(name=name).afirst()
 
-    async def _check_stream_owner_permission(self, stream, user_id: int, error_msg: str, **kwargs):
+    def _check_stream_owner_permission(self, stream, error_msg: str, **kwargs):
         """Return an error dict if the caller is not a superuser or the stream owner, else None."""
-        requester = self.scope["user"]
-
-        def _check(s, u):
-            return s.user.id, getattr(u, "is_superuser", False)
-
-        stream_user_id, is_superuser = await database_sync_to_async(_check)(stream, requester)
-        if not is_superuser and (not user_id or stream_user_id != user_id):
+        if not self._may_modify(stream.user_id):
             return self._error(error_msg, **kwargs)
         return None
+
+    async def _broadcast_stream_event(self, stream, data: dict) -> None:
+        """Send stream metadata on ``home``; consumers forward it only to viewers allowed to see the stream."""
+        await self.channel_layer.group_send("home", stream_access.stream_event(stream, data))
 
     async def _is_name_taken(self, custom_name: str) -> bool:
         """Return True if custom_name conflicts with any registered username or first name."""
@@ -1242,12 +1517,12 @@ class HomeConsumer(AsyncWebsocketConsumer):
     # File / album management
     # -------------------------------------------------------------------------
 
-    def _check_file_permission(self, pk: int, user_id: int, **kwargs):
+    def _check_file_permission(self, pk: int, **kwargs):
         """Return (file_instance, error_dict). Exactly one will be non-None."""
         file = Files.objects.filter(pk=pk).first()
         if file is None:
             return None, self._error(_ERR_FILE_NOT_FOUND, **kwargs)
-        if user_id and file.user.id != user_id and not self.scope["user"].is_superuser:
+        if not self._may_modify(file.user_id):
             return None, self._error(_ERR_FILE_OWNED_BY_OTHER, **kwargs)
         return file, None
 
@@ -1262,7 +1537,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         """
         log.debug("set_file_albums user_id: %s pk: %s", user_id, pk)
         log.debug("albums: %s", albums)
-        file, err = self._check_file_permission(pk, user_id, **kwargs)
+        file, err = self._check_file_permission(pk, **kwargs)
         if err:
             return err
         file_albums = dict(Albums.objects.filter(files__id=pk).values_list("id", "name"))
@@ -1274,10 +1549,8 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug(f"Sent albums: {albums}")
         log.debug(f"Current Albums: {file_albums}")
         added = {}
-        allowed = Albums.objects.all()
-        if not self.scope["user"].is_superuser:
-            # only albums the caller owns may be attached
-            allowed = allowed.filter(user_id=user_id)
+        # only albums the caller owns may be attached (superusers: any album)
+        allowed = Albums.objects.all() if self._authed_user().is_superuser else self._own_albums()
         for album_id in albums:
             if album_id not in file_albums:
                 album = allowed.filter(id=album_id).first()
@@ -1312,10 +1585,12 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("remove_file_album user_id: %s pk: %s", user_id, pk)
         if not album:
             return self._error("No album specified.", **kwargs)
-        file, err = self._check_file_permission(pk, user_id, **kwargs)
+        file, err = self._check_file_permission(pk, **kwargs)
         if err:
             return err
-        album = Albums.objects.get(id=album)
+        album = Albums.objects.filter(id=album).first()
+        if album is None:
+            return self._error(_ERR_ALBUM_NOT_FOUND, **kwargs)
         file.albums.remove(album)
         file_album_websocket.apply_async(
             args=[{"event": "set-file-albums", "file_id": pk, "removed_from": {album.id: album.name}}, user_id],
@@ -1346,17 +1621,18 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("create: %s", create_if_absent)
         if not album and not album_name:
             return self._error("No album specified.", **kwargs)
-        file, err = self._check_file_permission(pk, user_id, **kwargs)
+        file, err = self._check_file_permission(pk, **kwargs)
         if err:
             return err
+        own_albums = self._own_albums()
         if album:
-            qalbum = Albums.objects.filter(pk=album, user_id=user_id)
+            qalbum = own_albums.filter(pk=album)
         else:
-            qalbum = Albums.objects.filter(name=album_name, user_id=user_id)
+            qalbum = own_albums.filter(name=album_name)
         if qalbum:
             selected_album = qalbum[0]
         elif create_if_absent and album_name:
-            selected_album = Albums.objects.create(user_id=user_id, name=album_name)
+            selected_album = Albums.objects.create(user_id=self._authed_user().id, name=album_name)
         else:
             return self._error(_ERR_ALBUM_NOT_FOUND, **kwargs)
         file.albums.add(selected_album)
@@ -1385,16 +1661,18 @@ class HomeConsumer(AsyncWebsocketConsumer):
             return self._error("No albums specified.", **kwargs)
         if action not in ("add", "remove"):
             return self._error("Action must be 'add' or 'remove'.", **kwargs)
+        user = self._authed_user()
+        if user is None:
+            return self._error(_ERR_AUTH_REQUIRED, **kwargs)
+        own_albums = self._own_albums()
         if album_name and action == "add":
-            qalbum = Albums.objects.filter(name=album_name, user_id=user_id)
-            album_objs = list(qalbum) if qalbum else [Albums.objects.create(user_id=user_id, name=album_name)]
+            qalbum = own_albums.filter(name=album_name)
+            album_objs = list(qalbum) if qalbum else [Albums.objects.create(user_id=user.id, name=album_name)]
         else:
-            album_objs = list(Albums.objects.filter(id__in=albums or [], user_id=user_id))
+            album_objs = list(own_albums.filter(id__in=albums or []))
             if not album_objs:
                 return self._error("Albums not found.", **kwargs)
-        files = Files.objects.filter(id__in=pks)
-        if not self.scope["user"].is_superuser:
-            files = files.filter(user_id=user_id)
+        files = self._owned_rows(Files, pks)
         count = 0
         for file in files:
             getattr(file.albums, action)(*album_objs)
@@ -1412,20 +1690,14 @@ class HomeConsumer(AsyncWebsocketConsumer):
     # dispatch album.updated (tagging never saves the row, so the post_save
     # signal that normally fires it does not).
 
-    def _check_entity_permission(self, model, pk, user_id: int, label: str, **kwargs):
+    def _check_entity_permission(self, model, pk, label: str, **kwargs):
         """Return (instance, error_dict). Exactly one will be non-None."""
         entity = model.objects.filter(pk=pk).first()
         if entity is None:
             return None, self._error(f"{label} not found.", **kwargs)
-        if user_id and entity.user_id != user_id and not self.scope["user"].is_superuser:
+        if not self._may_modify(entity.user_id):
             return None, self._error(f"{label} owned by another user.", **kwargs)
         return entity, None
-
-    def _owned_rows(self, model, pks, user_id: int):
-        qs = model.objects.filter(pk__in=pks or [])
-        if not self.scope["user"].is_superuser:
-            qs = qs.filter(user_id=user_id)
-        return qs
 
     def _validate_bulk_tags(self, tags, action: str, **kwargs) -> tuple:
         names = clean_tag_names(tags)
@@ -1455,7 +1727,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("add_file_tag: user_id=%s pk=%s tag=%s", user_id, pk, tag)
         if not tag or not tag.strip():
             return self._error(_ERR_NO_TAG_SPECIFIED, **kwargs)
-        file, err = self._check_file_permission(pk, user_id, **kwargs)
+        file, err = self._check_file_permission(pk, **kwargs)
         if err:
             return err
         name, created = add_entity_tag(file, tag, xmp=False)
@@ -1467,7 +1739,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("remove_file_tag: user_id=%s pk=%s tag=%s", user_id, pk, tag)
         if not tag:
             return self._error(_ERR_NO_TAG_SPECIFIED, **kwargs)
-        file, err = self._check_file_permission(pk, user_id, **kwargs)
+        file, err = self._check_file_permission(pk, **kwargs)
         if err:
             return err
         if not remove_entity_tag(file, tag, xmp=False):
@@ -1479,7 +1751,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("add_%s_tag: user_id=%s pk=%s tag=%s", label.lower(), user_id, pk, tag)
         if not tag or not tag.strip():
             return self._error(_ERR_NO_TAG_SPECIFIED, **kwargs)
-        entity, err = self._check_entity_permission(model, pk, user_id, label, **kwargs)
+        entity, err = self._check_entity_permission(model, pk, label, **kwargs)
         if err:
             return err
         name, created = add_entity_tag(entity, tag)
@@ -1491,7 +1763,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         log.debug("remove_%s_tag: user_id=%s pk=%s tag=%s", label.lower(), user_id, pk, tag)
         if not tag:
             return self._error(_ERR_NO_TAG_SPECIFIED, **kwargs)
-        entity, err = self._check_entity_permission(model, pk, user_id, label, **kwargs)
+        entity, err = self._check_entity_permission(model, pk, label, **kwargs)
         if err:
             return err
         if not remove_entity_tag(entity, tag):
@@ -1518,7 +1790,11 @@ class HomeConsumer(AsyncWebsocketConsumer):
         names, err = self._validate_bulk_tags(tags, action, **kwargs)
         if err:
             return err
-        files = self._owned_rows(Files, pks, user_id)
+        files = list(self._owned_rows(Files, pks))
+        if not files:
+            # nothing the caller may edit: create no tags, send no event
+            return None
+        file_pks = [file.pk for file in files]
         if action == "add":
             tag_objs = [Tag.objects.get_or_create_tag(name) for name in names]
             for file in files:
@@ -1526,18 +1802,22 @@ class HomeConsumer(AsyncWebsocketConsumer):
                     file.tags.get_or_create(tag=tag_obj, defaults={"xmp": False})
             changed = {"added": [tag_obj.name for tag_obj in tag_objs]}
         else:
-            removed_qs = FileTag.objects.filter(file__in=files, tag__name__in=names, xmp=False)
+            removed_qs = FileTag.objects.filter(file_id__in=file_pks, tag__name__in=names, xmp=False)
             removed_pks = list(removed_qs.values_list("tag_id", flat=True).distinct())
             removed_qs.delete()
             Tag.objects.prune_orphans(removed_pks)
             changed = {"removed": names}
         self._file_tags_changed(
-            {"event": "bulk-set-file-tags", "pks": list(files.values_list("id", flat=True)), **changed},
+            {"event": "bulk-set-file-tags", "pks": file_pks, **changed},
             user_id,
         )
         return None
 
     def _bulk_edit_entity_tags(self, entities, names: list, action: str, notify, user_id: int) -> None:
+        entities = list(entities)
+        if not entities:
+            # nothing the caller may edit: create no tags
+            return
         if action == "add":
             # resolve canonical tags once, not per entity
             tag_objs = [Tag.objects.get_or_create_tag(name) for name in names]
@@ -1558,7 +1838,7 @@ class HomeConsumer(AsyncWebsocketConsumer):
         names, err = self._validate_bulk_tags(tags, action, **kwargs)
         if err:
             return err
-        albums = self._owned_rows(Albums, pks, user_id)
+        albums = self._owned_rows(Albums, pks)
         self._bulk_edit_entity_tags(albums, names, action, self._album_tags_changed, user_id)
         return None
 
@@ -1569,12 +1849,15 @@ class HomeConsumer(AsyncWebsocketConsumer):
         names, err = self._validate_bulk_tags(tags, action, **kwargs)
         if err:
             return err
-        streams = self._owned_rows(Stream, pks, user_id)
+        streams = self._owned_rows(Stream, pks)
         self._bulk_edit_entity_tags(streams, names, action, self._stream_tags_changed, user_id)
         return None
 
     async def check_for_update(self, *args, **kwargs) -> dict:
         log.debug("async - check_for_update")
+        user = self._authed_user()
+        if not (user and user.is_superuser):
+            return self._error(_ERR_PERMISSION_DENIED)
         data = {"event": "message", "bsclass": "info", "delay": "2000", "message": "Checking for Update..."}
         await self.send(text_data=json.dumps(data))
         result = await sync_to_async(version_check)()
@@ -1587,13 +1870,3 @@ class HomeConsumer(AsyncWebsocketConsumer):
             message = f"{site_settings.site_title} is Up-to-Date."
             bsclass, delay = "success", "6000"
         return {"event": "message", "bsclass": bsclass, "delay": delay, "message": message}
-
-
-def filter_kwargs(pks: List[int], user_id: int) -> dict:
-    # generates kwargs for filter object, filters to user for non admin api requests
-    # accepts list of pks, user id int
-    # returns kwargs for django model filter()
-    kwargs = {"pk__in": pks}
-    if not ((user := CustomUser.objects.get(pk=user_id)).is_superuser):
-        kwargs["user"] = user
-    return kwargs
