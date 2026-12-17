@@ -1037,8 +1037,10 @@ paths:
       summary: Redirect to a Random File in an Album (by album ID)
       description: |
         Redirects to the raw URL of a random file in the given album.
-        Unauthenticated requests are allowed for public albums; private albums
-        return 404 when unauthenticated.
+        Access follows the album listing (`/files/?album=`): album owners see
+        every file; anyone else needs a public album (password albums require
+        `?password=`) and is only offered files that are neither private nor
+        password-protected.
       tags:
         - Albums
       security:
@@ -1050,13 +1052,21 @@ paths:
           required: true
           schema:
             type: integer
+        - name: password
+          in: query
+          description: Album password, for password-protected albums
+          required: false
+          schema:
+            type: string
       responses:
         "302":
           description: Redirect to a random file's raw URL
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Album password required, or the album's max views are used up
         "404":
-          description: Album not found (or private and unauthenticated)
+          description: Album not found (or private)
 
   /random/album/{user_album}/{idname}/:
     get:
@@ -1081,13 +1091,21 @@ paths:
           required: true
           schema:
             type: string
+        - name: password
+          in: query
+          description: Album password, for password-protected albums
+          required: false
+          schema:
+            type: string
       responses:
         "302":
           description: Redirect to a random file's raw URL
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Album password required, or the album's max views are used up
         "404":
-          description: Album not found (or private and unauthenticated)
+          description: Album not found (or private)
 
   /shorten/:
     post:
@@ -2203,7 +2221,9 @@ paths:
         Returns the slash commands available to the requesting user for the
         given stream, plus chat context so clients know whether to show the
         input bar. Authentication is optional; owners receive additional
-        stream/moderation commands.
+        stream/moderation commands. Private streams return 404 to anonymous
+        callers. For password-protected streams, `title` and `description`
+        are blank unless the caller is the owner or passes `?password=`.
       tags:
         - Streams
       security:
@@ -2211,6 +2231,12 @@ paths:
         - {}
       parameters:
         - $ref: "#/components/parameters/StreamName"
+        - name: password
+          in: query
+          description: Stream password, for password-protected streams
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           description: Available commands and chat context
@@ -2219,7 +2245,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/StreamCommands"
         "404":
-          description: Stream not found
+          description: Stream not found (or private and unauthenticated)
 
   /stream/auth/:
     get:

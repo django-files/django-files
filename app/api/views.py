@@ -35,6 +35,7 @@ from django.core.paginator import Paginator
 from django.core.signing import TimestampSigner
 from django.db.models import Count, Max, Q, QuerySet, Sum
 from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import Length
 from django.forms.models import model_to_dict
 from django.http import HttpResponse, HttpResponseNotAllowed, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render, reverse
@@ -567,9 +568,12 @@ def random_album(request, user_album: str, idname: str = ""):
     try:
         album = get_object_or_404(Albums, **kwargs)
         log.debug("random_album: %s: %s: %s", request.method, album.name, album.private)
-        if not request.user.is_authenticated and album.private:
-            return HttpResponse(status=404)
-        files = Files.objects.filter(albums__id=album.id)
+        files, error = _album_files_queryset(request, album.id)
+        if error:
+            return error
+        if not _is_album_owner(request, album):
+            # never pick a file the redirect would only bounce to an unlock page
+            files = files.alias(password_length=Length("password")).filter(password_length=0)
         file = random.choice(files)
         url = reverse("home:url-raw-redirect", kwargs={"filename": file.name})
         log.debug("url: %s", url)
@@ -1061,6 +1065,22 @@ def recent_view(request):
         return JsonResponse({"error": f"{error}"}, status=400)
 
 
+def _is_album_owner(request, album) -> bool:
+    return request.user.is_superuser or (request.user.is_authenticated and request.user.id == album.user_id)
+
+
+def album_views_exhausted(request, album) -> bool:
+    """
+    True when a non-owner may no longer open the album because its max views
+    are used up. Mirrors the gallery page (home.views.files_view): a session
+    that already counted its view of the album keeps access, so the gallery's
+    own follow-up file-list requests still work after the last allowed view.
+    """
+    if not album.maxv or album.view < album.maxv:
+        return False
+    return request.session.get(f"view_album_{album.id}", True) is not False
+
+
 def _album_files_queryset(request, album_ref):
     """
     Files in an album, gated the same way as the album gallery page
@@ -1073,12 +1093,14 @@ def _album_files_queryset(request, album_ref):
     except (TypeError, ValueError, Albums.DoesNotExist):
         return None, JsonResponse({"error": "Album not found."}, status=404)
     qs = Files.objects.filtered_request(request, albums__id=album.id)
-    if request.user.is_superuser or (request.user.is_authenticated and request.user.id == album.user_id):
+    if _is_album_owner(request, album):
         return qs, None
     if album.private and (not request.user.is_authenticated or not album.password):
         return None, JsonResponse({"error": "Album not found."}, status=404)
     if album.password and not constant_time_compare(request.GET.get("password", ""), album.password):
         return None, JsonResponse({"error": "Album password required."}, status=403)
+    if album_views_exhausted(request, album):
+        return None, JsonResponse({"error": "Album view limit reached."}, status=403)
     visible = Q(private=False)
     if request.user.is_authenticated:
         visible |= Q(user_id=request.user.id)
@@ -2154,6 +2176,20 @@ def stream_subscribers_view(request, name):
     return JsonResponse({"count": count})
 
 
+def _stream_public_meta(request, stream, is_owner) -> dict:
+    """
+    Title/description for stream_commands_view. Password-protected streams only
+    reveal them to the owner or a caller supplying ?password=; everyone else
+    gets blanks so the response keeps its shape (chat commands still work).
+    """
+    unlocked = (
+        is_owner or not stream.password or constant_time_compare(request.GET.get("password", ""), stream.password)
+    )
+    if not unlocked:
+        return {"title": "", "description": ""}
+    return {"title": stream.title or "", "description": stream.description or ""}
+
+
 @csrf_exempt
 @require_http_methods(["GET"])
 @auth_from_token(no_fail=True)
@@ -2173,6 +2209,10 @@ def stream_commands_view(request, name):
     user = request.user
     is_authenticated = bool(getattr(user, "is_authenticated", False) and user.pk)
     is_owner = is_authenticated and (user == stream.user or getattr(user, "is_superuser", False))
+    # same visibility gate as the live page: private streams are hidden from anonymous visitors
+    if not stream.public and not is_authenticated:
+        return JsonResponse({"error": STREAM_NOT_FOUND_ERROR}, status=404)
+    meta = _stream_public_meta(request, stream, is_owner)
 
     commands = []
 
@@ -2216,8 +2256,8 @@ def stream_commands_view(request, name):
     return JsonResponse(
         {
             "stream": name,
-            "title": stream.title or "",
-            "description": stream.description or "",
+            "title": meta["title"],
+            "description": meta["description"],
             "is_live": stream.is_live,
             "is_public": stream.public,  # model field is `public`
             "live_chat": stream.live_chat,
