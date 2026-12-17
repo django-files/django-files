@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 from io import BytesIO
 
@@ -112,10 +113,16 @@ class ImageProcessor(object):
         # casts exif nested json into nested dictionary
         if isinstance(v, TiffImagePlugin.IFDRational):
             try:
-                return float(v)
+                v = float(v)
             except ZeroDivisionError as error:
                 log.debug("error: %s", error)
                 return 0
+        if isinstance(v, float):
+            # NaN/Infinity serialize to invalid JSON, which the exif JSONField's
+            # CHECK constraint rejects (a 500 on upload). Pillow 13+ returns NaN
+            # from float(IFDRational) for a zero denominator, e.g. a 0/0 GPS
+            # rational, where older versions raised the ZeroDivisionError above.
+            return v if math.isfinite(v) else 0
         elif isinstance(v, tuple):
             return tuple(cls.cast(t) for t in v)
         elif isinstance(v, bytes):
