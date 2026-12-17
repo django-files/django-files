@@ -28,9 +28,14 @@ export async function fetchFiles(
     types = null,
     extraParams = {}
 ) {
-    const privacy = new URL(location.href).searchParams.get('privacy')
+    const params = new URL(location.href).searchParams
+    const privacy = params.get('privacy')
+    // password-protected albums are unlocked with ?password= on the gallery
+    // page; the API enforces the same gate, so forward it
+    const password = album ? params.get('password') : null
     return fetchPaginated('/api/files/', page, count, {
         album,
+        password,
         ordering,
         type: types,
         ...(privacy ? { privacy } : {}),

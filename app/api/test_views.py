@@ -1210,3 +1210,175 @@ class PerAlbumPublicUploadTestCase(TestCase):
         self.assertEqual(response.status_code, 200)
         self.album.refresh_from_db()
         self.assertFalse(self.album.public_uploads)
+
+
+class AlbumFilesAccessTestCase(TestCase):
+    """GHSA-5cgj-9vrp-x976: /api/files/?album= must apply album and file privacy gates."""
+
+    FILE_PW = "FilePass-SENTINEL"  # nosec  # NOSONAR
+    ALBUM_PW = "AlbumPass-SENTINEL"  # nosec  # NOSONAR
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.owner = CustomUser.objects.create_user(username="alice", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.other = CustomUser.objects.create_user(username="bob", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.superuser = CustomUser.objects.create_superuser(
+            username="root", email="root@test.com", password=TEST_PASSWORD  # nosec  # NOSONAR
+        )
+        cls.private_album = Albums.objects.create(user=cls.owner, name="private", private=True)
+        cls.password_album = Albums.objects.create(user=cls.owner, name="locked", password=cls.ALBUM_PW)
+        cls.public_album = Albums.objects.create(user=cls.owner, name="public")
+
+        def make(name, **kwargs):
+            return Files.objects.create(user=cls.owner, name=name, file=name, mime="text/plain", **kwargs)
+
+        cls.public_file = make("public.txt")
+        cls.private_file = make("private.txt", private=True)
+        cls.pw_file = make("pw.txt", password=cls.FILE_PW, exif={"GPSInfo": {"2": [1, 2, 3]}}, info="secret info")
+        for album in (cls.private_album, cls.password_album, cls.public_album):
+            album.files_set.add(cls.public_file, cls.private_file, cls.pw_file)
+
+    def setUp(self):
+        from django.core.cache import cache as _cache
+
+        # files_view is cache_page'd; don't let one test's response leak into another
+        _cache.clear()
+
+    def list_album(self, album, **params):
+        return self.client.get(
+            reverse("api:files-amount", kwargs={"page": 1, "count": 100}), {"album": album.id, **params}
+        )
+
+    def names(self, response):
+        return {f["name"] for f in response.json()["files"]}
+
+    def assert_no_secrets(self, response):
+        self.assertNotIn(self.FILE_PW, response.content.decode())
+
+    def test_anonymous_private_album_404(self):
+        self.assertEqual(self.list_album(self.private_album).status_code, 404)
+
+    def test_non_owner_private_album_404(self):
+        self.client.force_login(self.other)
+        self.assertEqual(self.list_album(self.private_album).status_code, 404)
+
+    def test_password_album_requires_album_password(self):
+        self.assertEqual(self.list_album(self.password_album).status_code, 403)
+        self.assertEqual(self.list_album(self.password_album, password="wrong").status_code, 403)  # nosec
+        response = self.list_album(self.password_album, password=self.ALBUM_PW)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.names(response), {"public.txt", "pw.txt"})
+        self.assert_no_secrets(response)
+
+    def test_unknown_or_bad_album_404(self):
+        url = reverse("api:files-amount", kwargs={"page": 1, "count": 100})
+        self.assertEqual(self.client.get(url, {"album": "999999"}).status_code, 404)
+        self.assertEqual(self.client.get(url, {"album": "abc"}).status_code, 404)
+
+    def test_anonymous_public_album_hides_private_and_locks_password_files(self):
+        response = self.list_album(self.public_album)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.names(response), {"public.txt", "pw.txt"})
+        self.assert_no_secrets(response)
+        pw = next(f for f in response.json()["files"] if f["name"] == "pw.txt")
+        self.assertTrue(pw["locked"])
+        self.assertTrue(pw["has_password"])
+        self.assertEqual(pw["password"], "")
+        self.assertNotIn("password=", pw["url"])
+        self.assertEqual(pw["thumb"], "")
+        self.assertEqual(pw["exif"], {})
+        self.assertEqual(pw["info"], "")
+
+    def test_non_owner_public_album_same_as_anonymous(self):
+        self.client.force_login(self.other)
+        response = self.list_album(self.public_album)
+        self.assertEqual(self.names(response), {"public.txt", "pw.txt"})
+        self.assert_no_secrets(response)
+
+    def test_privacy_param_cannot_bypass_gate(self):
+        response = self.list_album(self.public_album, privacy="private")
+        self.assertEqual(response.json()["files"], [])
+
+    def test_owner_sees_everything(self):
+        self.client.force_login(self.owner)
+        for album in (self.private_album, self.password_album, self.public_album):
+            response = self.list_album(album)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(self.names(response), {"public.txt", "private.txt", "pw.txt"})
+            pw = next(f for f in response.json()["files"] if f["name"] == "pw.txt")
+            self.assertFalse(pw["locked"])
+            self.assertEqual(pw["password"], self.FILE_PW)
+
+    def test_superuser_sees_everything(self):
+        self.client.force_login(self.superuser)
+        response = self.list_album(self.private_album)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.names(response), {"public.txt", "private.txt", "pw.txt"})
+
+    def test_locked_preview_page_does_not_leak_password(self):
+        response = self.client.get(reverse("home:url-route", kwargs={"filename": "pw.txt"}))
+        self.assertEqual(response.status_code, 403)
+        self.assert_no_secrets(response)
+
+
+class AlbumAttachOwnershipTestCase(TestCase):
+    """Files may only be attached to albums the caller owns (or that allow public uploads)."""
+
+    @classmethod
+    def setUpTestData(cls):
+        call_command("loaddata", "settings/fixtures/sitesettings.json", verbosity=0)
+        cls.owner = CustomUser.objects.create_user(username="alice2", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.other = CustomUser.objects.create_user(username="bob2", password=TEST_PASSWORD)  # nosec  # NOSONAR
+        cls.private_album = Albums.objects.create(user=cls.owner, name="private", private=True)
+        cls.drop_box = Albums.objects.create(user=cls.owner, name="drop-box", public_uploads=True)
+
+    def setUp(self):
+        site_settings = SiteSettings.objects.settings()
+        site_settings.pub_load = False
+        site_settings.per_album_public_uploads = True
+        site_settings.save()
+
+    def upload(self, data=None, **headers):
+        payload = {"file": SimpleUploadedFile("drop.txt", b"hello", content_type="text/plain"), **(data or {})}
+        return self.client.post(reverse("api:upload"), payload, headers=headers)
+
+    def test_header_post_album_mismatch_is_rejected(self):
+        response = self.upload({"albums": str(self.private_album.id)}, albums=str(self.drop_box.id))
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(self.private_album.files_set.exists())
+
+    def test_public_upload_with_sitewide_pub_load_cannot_target_private_album(self):
+        site_settings = SiteSettings.objects.settings()
+        site_settings.pub_load = True
+        site_settings.save()
+        response = self.upload({"albums": str(self.private_album.id)})
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self.private_album.files_set.exists())
+
+    def test_authenticated_upload_cannot_target_foreign_album(self):
+        self.client.force_login(self.other)
+        response = self.upload({"albums": str(self.private_album.id)})
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self.private_album.files_set.exists())
+
+    def test_files_edit_cannot_attach_foreign_album(self):
+        file = Files.objects.create(user=self.other, name="b.txt", file="b.txt", mime="text/plain")
+        self.client.force_login(self.other)
+        response = self.client.post(
+            reverse("api:files-edit"),
+            data=json.dumps({"ids": [file.id], "albums": [self.private_album.id]}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(file.albums.exists())
+
+    def test_websocket_set_file_albums_cannot_attach_foreign_album(self):
+        from unittest import mock
+
+        file = Files.objects.create(user=self.other, name="c.txt", file="c.txt", mime="text/plain")
+        consumer = HomeConsumer()
+        consumer.scope = {"user": self.other}
+        with mock.patch("home.consumers.file_album_websocket"):
+            consumer.set_file_albums(user_id=self.other.id, pk=file.id, albums=[self.private_album.id])
+        self.assertFalse(file.albums.exists())

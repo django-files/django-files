@@ -373,7 +373,9 @@ def upload_view(request):
     log.debug(redact_log(post))
     log.debug(request.FILES)
     site_settings = SiteSettings.objects.settings()
-    target_album = request.headers.get("albums") or post.get("albums")
+    # POST fields override headers in parse_headers, so gate on the same value
+    # the upload will actually be attached to
+    target_album = post.get("albums") or request.headers.get("albums")
     if not request.user.is_authenticated:
         if not (site_settings.pub_load or album_allows_public_upload(target_album)):
             return JsonResponse({"error": "Public uploads are disabled."}, status=403)
@@ -1050,11 +1052,33 @@ def recent_view(request):
         return JsonResponse({"error": f"{error}"}, status=400)
 
 
-def _files_base_queryset(request, user, album):
+def _album_files_queryset(request, album_ref):
+    """
+    Files in an album, gated the same way as the album gallery page
+    (home.views.files_view + handle_lock). Returns (queryset, error_response).
+    Album owners and superusers see everything; anyone else needs the album to
+    be public (or unlocked with ?password=) and never sees others' private files.
+    """
+    try:
+        album = Albums.objects.get(id=int(album_ref))
+    except (TypeError, ValueError, Albums.DoesNotExist):
+        return None, JsonResponse({"error": "Album not found."}, status=404)
+    qs = Files.objects.filtered_request(request, albums__id=album.id)
+    if request.user.is_superuser or (request.user.is_authenticated and request.user.id == album.user_id):
+        return qs, None
+    if album.private and (not request.user.is_authenticated or not album.password):
+        return None, JsonResponse({"error": "Album not found."}, status=404)
+    if album.password and not constant_time_compare(request.GET.get("password", ""), album.password):
+        return None, JsonResponse({"error": "Album password required."}, status=403)
+    visible = Q(private=False)
+    if request.user.is_authenticated:
+        visible |= Q(user_id=request.user.id)
+    return qs.filter(visible), None
+
+
+def _files_base_queryset(request, user):
     qs = Files.objects.filtered_request
     prefetch = ("albums", "tags__tag")
-    if album:
-        return qs(request, albums__id=album).select_related("user").prefetch_related(*prefetch)
     if user == "0":
         # grabs files for ALL users; user parameter only accepted for superusers
         return qs(request).select_related("user").prefetch_related(*prefetch)
@@ -1090,7 +1114,13 @@ def files_view(request, page, count=25):
     elif request.user.is_authenticated:
         user = request.user.id
     log.debug("user: %s", user)
-    q = _files_base_queryset(request, user, request.GET.get("album"))
+    if album := request.GET.get("album"):
+        q, error = _album_files_queryset(request, album)
+        if error:
+            return error
+        q = q.select_related("user").prefetch_related("albums", "tags__tag")
+    else:
+        q = _files_base_queryset(request, user)
     if q is None:
         return JsonResponse({"error": "Not Authenticated"}, status=401)
     q = _apply_search_filter(q, request)
@@ -1114,7 +1144,7 @@ def files_view(request, page, count=25):
         default="-created",
     )
     page_items, _next = paginate_no_count(q, page, count)
-    files = extract_files(page_items)
+    files = extract_files(page_items, viewer=request.user)
     # log.debug("files: %s", files)
     response = {
         "files": files,
@@ -1166,7 +1196,7 @@ def files_edit_view(request):
             if "albums" in data:
                 # queryset = queryset.prefetch_related('albums')
                 # albums = Albums.objects.filter(id__in=data["albums"])
-                count = max(count, set_albums(queryset, data["albums"]))
+                count = max(count, set_albums(queryset, data["albums"], request.user))
                 del data["albums"]
             if data:
                 log.debug("data: %s", data)
@@ -1181,9 +1211,12 @@ def files_edit_view(request):
         return JsonResponse({"error": f"{error}"}, status=400)
 
 
-def set_albums(queryset: QuerySet, album_ids: List[int]) -> int:
+def set_albums(queryset: QuerySet, album_ids: List[int], user) -> int:
     log.debug("edit_albums: %s: %s", album_ids, queryset)
     albums = Albums.objects.filter(id__in=album_ids)
+    if not user.is_superuser:
+        # only albums the editor owns may be attached
+        albums = albums.filter(user=user)
     log.debug("albums: %s", albums)
     count = 0
     if albums:
@@ -1241,7 +1274,7 @@ def _file_view_update(request, file):
         return JsonResponse({"error": error}, status=400)
     queryset = Files.objects.filter(id=file.id)
     if "albums" in data:
-        set_albums(queryset, data["albums"])
+        set_albums(queryset, data["albums"], request.user)
         del data["albums"]
     # drop any fields outside the editable allowlist before the ORM update
     data = {k: v for k, v in data.items() if k in _EDITABLE_FILE_FIELDS}

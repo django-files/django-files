@@ -81,17 +81,39 @@ def serialize_users(users: List[CustomUser]) -> List[Dict[str, Any]]:
     return [serialize_user(user) for user in users]
 
 
-def extract_files(q: Files.objects):
+def _locked_for_viewer(file: Files, viewer) -> bool:
+    """
+    True when `viewer` must not get anything that opens a password-protected
+    file: the password itself, a password-bearing preview URL, a thumbnail,
+    or its EXIF/metadata. viewer=None is the legacy owner-scoped path (e.g.
+    signal broadcasts to the owner's websocket group).
+    """
+    if not file.password or viewer is None:
+        return False
+    return not (viewer.is_superuser or file.user_id == viewer.id)
+
+
+def extract_files(q: Files.objects, viewer=None):
     site_settings = site_settings_processor(None)["site_settings"]
     files = []
     for file in q:
+        locked = _locked_for_viewer(file, viewer)
         data = model_to_dict(file, exclude=["file", "thumb", "albums"])
         data["user_name"] = file.user.get_name()
         data["user_username"] = file.user.username
+        data["has_password"] = bool(file.password)
+        data["locked"] = locked
 
-        data["url"] = site_settings["site_url"] + file.preview_uri()
+        data["url"] = site_settings["site_url"] + file.preview_uri(include_password=not locked)
         data["thumb"] = site_settings["site_url"] + file.thumb_path
         data["raw"] = site_settings["site_url"] + file.raw_path
+        if locked:
+            # raw/preview still resolve, but only to the password-gated unlock page
+            data["password"] = ""
+            data["thumb"] = ""
+            data["exif"] = {}
+            data["meta"] = {}
+            data["info"] = ""
         data["date"] = file.date
         albums = list(file.albums.all())
         data["albums"] = [a.id for a in albums]
