@@ -37,6 +37,9 @@ let showMap = document.querySelector('.show-map')
 if (showMap) showMap.onclick = changeView
 
 let params = new URL(document.location.toString()).searchParams
+// Captured at load: opening the preview panel pushes /u/<file> onto the
+// history, so location.href can't be relied on for later page fetches.
+const albumPassword = params.getAll('password').at(-1) || null
 
 let activeTypes = new Set(
     (params.get('types') || '')
@@ -128,6 +131,9 @@ function setupScrollObserver() {
 document.addEventListener('click', (e) => {
     // Gallery view: .image-link anchors
     const galleryLink = e.target.closest('.image-link')
+    // locked (password-protected, not ours) files open the unlock page in a
+    // new tab via the link's default behavior instead of the preview panel
+    if (galleryLink?.dataset.locked) return
     if (galleryLink?.href) {
         e.preventDefault()
         openPanel(galleryLink.href, galleryLink.closest('.gallery-outer'))
@@ -136,6 +142,7 @@ document.addEventListener('click', (e) => {
 
     // List view: .dj-file-link-ref anchors inside the files table
     const tableLink = e.target.closest('.dj-file-link-ref')
+    if (tableLink?.dataset.locked) return
     if (tableLink?.href && tableLink.closest('#files-table')) {
         e.preventDefault()
         openPanel(tableLink.href)
@@ -903,8 +910,18 @@ async function addNodes() {
         50,
         params.get('album'),
         galleryOrdering,
-        getActiveTypesParam()
+        getActiveTypesParam(),
+        { password: albumPassword }
     )
+    if (!Array.isArray(data?.files)) {
+        // e.g. 403/404 when the album was locked or made private meanwhile
+        console.warn('fetchFiles failed:', data)
+        hideSkeletons()
+        nextPage = null
+        fetchLock = false
+        updateNoFilesOverlay()
+        return
+    }
     slideshowCallback(data)
     nextPage = data.next
     fileData.push(...data.files)
@@ -1094,6 +1111,7 @@ function addGalleryGeneric(file, top = false) {
     link.title = file.name
     link.target = '_blank'
     link.style.cssText = 'position:absolute;inset:0;display:block'
+    if (file.locked) link.dataset.locked = 'true'
 
     link.appendChild(buildNoThumbPlaceholder(file.mime))
     inner.prepend(link)
@@ -2069,8 +2087,12 @@ async function fetchAndPlotAllFiles(L) {
                 album,
                 galleryOrdering,
                 getActiveTypesParam(),
-                { has_gps: 1 }
+                { has_gps: 1, password: albumPassword }
             )
+            if (!Array.isArray(data?.files)) {
+                console.warn('fetchFiles failed:', data)
+                break
+            }
             page = data.next
 
             for (const file of data.files) {

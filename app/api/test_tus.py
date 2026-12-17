@@ -139,6 +139,26 @@ class TusHookTestCase(TestCase):
             site_settings.per_album_public_uploads = False
             site_settings.save()
 
+    def _with_drop_box(self):
+        site_settings = SiteSettings.objects.settings()
+        site_settings.per_album_public_uploads = True
+        site_settings.save()
+        self.addCleanup(
+            lambda: SiteSettings.objects.filter(pk=site_settings.pk).update(per_album_public_uploads=False)
+        )
+        return Albums.objects.create(user=self.user, name="drop-box-2", public_uploads=True)
+
+    def test_pre_create_rejects_empty_metadata_album_overriding_header(self):
+        album = self._with_drop_box()
+        payload = hook_payload("pre-create", headers={"albums": [str(album.id)]}, metadata={"albums": ""})
+        self.assertRejected(self.hook(payload), 401)
+
+    def test_pre_create_rejects_mixed_case_metadata_album_overriding_header(self):
+        album = self._with_drop_box()
+        private = Albums.objects.create(user=self.user, name="private-2", private=True)
+        payload = hook_payload("pre-create", headers={"albums": [str(album.id)]}, metadata={"Albums": str(private.id)})
+        self.assertRejected(self.hook(payload), 401)
+
     def test_pre_create_session_cookie_with_origin(self):
         self.client.login(username="tususer", password=TEST_PASSWORD)
         session_key = self.client.session.session_key

@@ -31,8 +31,11 @@ export async function fetchFiles(
     const params = new URL(location.href).searchParams
     const privacy = params.get('privacy')
     // password-protected albums are unlocked with ?password= on the gallery
-    // page; the API enforces the same gate, so forward it
-    const password = album ? params.get('password') : null
+    // page; the API enforces the same gate, so forward it. The server reads the
+    // last value, so match it if the param was ever duplicated. Callers whose
+    // URL may change (the preview panel pushes /u/<file>) pass it explicitly
+    // via extraParams.password.
+    const password = album ? params.getAll('password').at(-1) : null
     return fetchPaginated('/api/files/', page, count, {
         album,
         password,

@@ -24,7 +24,8 @@ $('#password-form').on('submit', function (event) {
         success: function (data) {
             console.log('data:', data)
             const url = new URL(window.location.href)
-            url.searchParams.append('password', password)
+            // set, not append: a stale ?password= must not shadow the new one
+            url.searchParams.set('password', password)
             window.location.replace(url.href)
         },
         error: function (jqXHR) {

@@ -245,6 +245,12 @@ function getFileLink(data, type, row, _meta) {
         .setAttribute('data-clipboard-text', row.url)
     fileLinkElem.querySelector('.dj-file-link-ref').href = row.url
     fileLinkElem.querySelector('.dj-file-link-ref').ariaLabel = row.name
+    if (row.locked) {
+        // opens the unlock page directly instead of the preview panel
+        const ref = fileLinkElem.querySelector('.dj-file-link-ref')
+        ref.dataset.locked = 'true'
+        ref.target = '_blank'
+    }
 
     const len = truncator.length
     let newName = row.name
