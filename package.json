@@ -18,7 +18,7 @@
     "prettier:write": "prettier --write ."
   },
   "overrides": {
-    "axios": "^1.18.1",
+    "axios": "^1.22.0",
     "node-domexception": "file:patches/node-domexception",
     "swagger-ui": {
       "react": "^18.3.1",
