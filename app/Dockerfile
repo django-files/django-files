@@ -15,8 +15,10 @@ ENV PYTHONDONTWRITEBYTECODE=1
 RUN apk add --update --no-cache alpine-sdk gcc libffi-dev musl-dev mysql-dev
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
-COPY app/requirements.txt /
-RUN uv pip install --system --no-cache -r /requirements.txt
+COPY app/requirements.lock /requirements.txt
+# These packages lack usable musllinux wheels; permit only their hash-pinned
+# source builds and require wheels for all other packages.
+RUN uv pip install --system --no-cache --require-hashes --only-binary :all: --no-binary mysqlclient,watchdog,zope-interface -r /requirements.txt
 
 
 FROM python:3.14-alpine

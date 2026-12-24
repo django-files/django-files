@@ -16,8 +16,10 @@ RUN apt-get -y update  &&  apt-get -y install --no-install-recommends  \
     build-essential gcc libmariadb-dev-compat pkg-config
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
-COPY app/requirements-build.txt /requirements.txt
-RUN uv pip install --system --no-cache -r /requirements.txt
+COPY app/requirements-build.lock /requirements.txt
+# mysqlclient lacks a usable wheel for this target; permit its hash-pinned
+# source build and require wheels for all other packages.
+RUN uv pip install --system --no-cache --require-hashes --only-binary :all: --no-binary mysqlclient -r /requirements.txt
 
 
 FROM ghcr.io/django-files/docker-nginx:1.31.9 AS nginx-base
